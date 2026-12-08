@@ -1,0 +1,7 @@
+# Clean URL aliases for quiz.smkbinabangsa.biz.id
+/quiz                  /                        302
+/quiz/                 /                        302
+/kuis                  /                        302
+/guru                  /?mode=guru              302
+/host                  /?mode=guru              302
+/studio                /?mode=guru              302
