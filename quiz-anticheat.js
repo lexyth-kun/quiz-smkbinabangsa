@@ -54,6 +54,49 @@
     }
   }
 
+  function isCoarseTouchDevice() {
+    try {
+      return Boolean(window.matchMedia && window.matchMedia("(pointer: coarse)").matches);
+    } catch (e) {
+      return false;
+    }
+  }
+
+  function classifyEpisode(typesSet) {
+    const has = t => typesSet.has(t);
+    if (has("duplicate_tab")) {
+      return { type: "duplicate_tab", label: "Membuka tab kuis ganda" };
+    }
+    if (has("screenshot_key")) {
+      return { type: "screenshot_key", label: "Menekan tombol tangkapan layar" };
+    }
+    if (has("devtools_shortcut")) {
+      return { type: "devtools_shortcut", label: "Membuka Inspect / Developer Tools" };
+    }
+    if (has("split_screen")) {
+      return { type: "split_screen", label: "Membuka layar belah (split-screen)" };
+    }
+    if (has("window_minimize")) {
+      return { type: "window_minimize", label: "Memperkecil jendela browser" };
+    }
+    if (has("page_hide")) {
+      return { type: "page_hide", label: "Keluar dari aplikasi browser" };
+    }
+    if (has("tab_hidden")) {
+      if (isCoarseTouchDevice() && has("app_blur")) {
+        return { type: "leave_app", label: "Keluar dari browser ke aplikasi lain" };
+      }
+      return { type: "tab_switch", label: "Membuka tab browser lain" };
+    }
+    if (has("exit_fullscreen")) {
+      return { type: "exit_fullscreen", label: "Keluar dari mode layar penuh" };
+    }
+    if (has("app_blur") || has("unfocused_window")) {
+      return { type: "floating_app", label: "Membuka jendela atau aplikasi lain di depan layar kuis" };
+    }
+    return { type: "focus_lost", label: "Meninggalkan fokus layar kuis" };
+  }
+
   function flushEpisodeReport() {
     if (!ProctorGuard.inEpisode || ProctorGuard.episodeReported) return;
     ProctorGuard.episodeReported = true;
@@ -62,44 +105,45 @@
       ProctorGuard.episodeReportTimer = null;
     }
 
-    const types = Array.from(ProctorGuard.episodeTypes);
-    const labels = Array.from(ProctorGuard.episodeLabels);
+    const diagnosed = classifyEpisode(ProctorGuard.episodeTypes);
     const awayMs = Math.max(0, Date.now() - ProctorGuard.episodeStartedAt);
 
     if (typeof ProctorGuard.onStrike === "function") {
       ProctorGuard.onStrike({
-        type: types.join("+") || "focus_lost",
-        label: labels.join(" + ") || "Keluar dari fokus layar kuis",
+        type: diagnosed.type,
+        label: diagnosed.label,
         awayMs,
         countAsStrike: true
       });
     }
   }
 
-  function recordEpisodeSignal(type, label, immediateFlush) {
+  function recordEpisodeSignal(type, immediateFlush) {
     if (!ProctorGuard.active) return;
     if (Date.now() < ProctorGuard.suppressUntil) return;
-
-    setCurtain(true, label);
 
     if (!ProctorGuard.inEpisode) {
       ProctorGuard.inEpisode = true;
       ProctorGuard.episodeStartedAt = Date.now();
       ProctorGuard.episodeTypes = new Set([type]);
-      ProctorGuard.episodeLabels = new Set([label]);
+      ProctorGuard.episodeLabels = new Set();
       ProctorGuard.episodeReported = false;
+
+      const preview = classifyEpisode(ProctorGuard.episodeTypes);
+      setCurtain(true, preview.label);
 
       if (immediateFlush) {
         flushEpisodeReport();
       } else {
-        // Wait 450ms to coalesce blur + visibilitychange + fullscreenchange from a single gesture
+        // Coalesce signals from a single gesture for 420ms to pick the exact single cause
         ProctorGuard.episodeReportTimer = setTimeout(() => {
           flushEpisodeReport();
-        }, 450);
+        }, 420);
       }
     } else {
       ProctorGuard.episodeTypes.add(type);
-      ProctorGuard.episodeLabels.add(label);
+      const preview = classifyEpisode(ProctorGuard.episodeTypes);
+      setCurtain(true, preview.label);
       if (immediateFlush && !ProctorGuard.episodeReported) {
         flushEpisodeReport();
       }
@@ -132,11 +176,7 @@
   function handleVisibilityChange() {
     if (!ProctorGuard.active) return;
     if (document.hidden || document.visibilityState === "hidden") {
-      recordEpisodeSignal(
-        "tab_hidden",
-        "Keluar Tab Browser / Menekan Tombol Home / Layar Utama",
-        false
-      );
+      recordEpisodeSignal("tab_hidden", false);
     } else if (ProctorGuard.inEpisode && !ProctorGuard.episodeReported) {
       flushEpisodeReport();
     }
@@ -144,20 +184,12 @@
 
   function handleWindowBlur() {
     if (!ProctorGuard.active) return;
-    recordEpisodeSignal(
-      "app_blur",
-      "Membuka Recent Apps / Pindah ke Aplikasi Lain / Jendela Mengambang",
-      false
-    );
+    recordEpisodeSignal("app_blur", false);
   }
 
   function handlePageHide() {
     if (!ProctorGuard.active) return;
-    recordEpisodeSignal(
-      "page_hide",
-      "Keluar dari Aplikasi Browser (Home / Pindah Aplikasi)",
-      true
-    );
+    recordEpisodeSignal("page_hide", true);
   }
 
   function handleFullscreenChange() {
@@ -168,11 +200,7 @@
       return;
     }
     if (ProctorGuard.hadFullscreen) {
-      recordEpisodeSignal(
-        "exit_fullscreen",
-        "Keluar dari Mode Layar Penuh (Fullscreen)",
-        false
-      );
+      recordEpisodeSignal("exit_fullscreen", false);
     }
   }
 
@@ -204,12 +232,10 @@
     // Exempt mobile virtual keyboard & minor iOS/Android address-bar height changes
     const heightShrink = !isTextEntryFocused() && baseH > 0 && h / baseH < 0.62;
 
-    if (widthShrink || heightShrink) {
-      recordEpisodeSignal(
-        "viewport_shrink",
-        "Memperkecil Layar / Membuka Split-Screen (Layar Belah)",
-        false
-      );
+    if (widthShrink) {
+      recordEpisodeSignal("split_screen", false);
+    } else if (heightShrink) {
+      recordEpisodeSignal("window_minimize", false);
     }
   }
 
@@ -221,7 +247,7 @@
 
     if (key === "printscreen") {
       e.preventDefault();
-      recordEpisodeSignal("screenshot_key", "Menekan Tombol Tangkapan Layar (PrintScreen)", true);
+      recordEpisodeSignal("screenshot_key", true);
       return;
     }
 
@@ -231,7 +257,7 @@
       (ctrl && key === "u")
     ) {
       e.preventDefault();
-      recordEpisodeSignal("devtools_shortcut", "Membuka Pintasan Inspeksi / Developer Tools", true);
+      recordEpisodeSignal("devtools_shortcut", true);
       return;
     }
 
@@ -240,7 +266,7 @@
       if (typeof ProctorGuard.onStrike === "function") {
         ProctorGuard.onStrike({
           type: "blocked_copy_shortcut",
-          label: "Mencoba Menyalin atau Menyimpan Halaman Soal (" + key.toUpperCase() + ")",
+          label: "Mencoba menyalin teks soal",
           awayMs: 0,
           countAsStrike: false
         });
@@ -269,11 +295,7 @@
           if (!ProctorGuard.active) return;
           const d = msg && msg.data;
           if (d && d.tabId && d.tabId !== ProctorGuard.tabId && d.type === "CLAIM_ACTIVE") {
-            recordEpisodeSignal(
-              "duplicate_tab",
-              "Membuka Tab Kuis Ganda pada Browser yang Sama",
-              true
-            );
+            recordEpisodeSignal("duplicate_tab", true);
           }
         };
         ProctorGuard.channel.postMessage({ type: "CLAIM_ACTIVE", tabId: ProctorGuard.tabId });
@@ -308,14 +330,10 @@
           ProctorGuard.sawFocus = true;
         } else if (ProctorGuard.sawFocus) {
           ProctorGuard.sawFocus = false;
-          recordEpisodeSignal(
-            "unfocused_window",
-            "Layar Kuis Kehilangan Fokus (Recent Apps / Aplikasi Mengambang / Notifikasi)",
-            false
-          );
+          recordEpisodeSignal("unfocused_window", false);
         }
       }
-    }, 300);
+    }, 350);
   }
 
   function stopWatchdog() {

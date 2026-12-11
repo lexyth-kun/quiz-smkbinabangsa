@@ -17,20 +17,29 @@ const DEFAULT_GAS_URL =
 const DEFAULT_TEACHER_PIN = "201023";
 const FALLBACK_VAULT_SECRET = "BB_NEXUS_QUIZ_VAULT_2026_SMK_BINA_BANGSA_MULTI_9941";
 
-// Isolate-level fast memory store synchronized with Google Apps Script Cloud DB
+// Isolate-level fast memory store synchronized with Cloudflare Edge Cache + Cloud DB
 const MEM = {
   hydratedAt: 0,
   hydratingPromise: null,
-  teachers: null, // array of teacher accounts
+  teachers: null,
   teachersUpdatedAt: "",
   bank: null,
   bankUpdatedAt: "",
   roomIndex: {},
   rooms: {},
-  players: {} // key: `${pin}__${playerId}`
+  players: {},        // key: `${pin}__${playerId}`
+  vaultCache: {},     // key: `${pin}__${cipherHash}` -> decrypted vault obj
+  lastCloudWrite: {}, // key: cloudKeyId -> timestamp ms
+  lobbyTopCache: {},  // key: pin -> { at, total, top }
+  aesKeys: {},        // secret -> CryptoKey
+  hmacKeys: {}        // secret -> CryptoKey
 };
 
-const CLOUD_TTL_MS = 1600;
+const CLOUD_TTL_MS = 6000;
+const TEACHER_CLOUD_TTL_MS = 2500;
+const GAS_FETCH_TIMEOUT_MS = 4500;
+const EDGE_SNAPSHOT_URL = "https://edge-cache.ruangkuis.internal/cloud-snapshot-v2";
+const PLAYER_WRITE_THROTTLE_MS = 12000;
 
 function corsHeaders() {
   return {
@@ -61,8 +70,18 @@ function getGasUrl(env) {
   return (env && env.QUIZ_GAS_URL) ? String(env.QUIZ_GAS_URL) : DEFAULT_GAS_URL;
 }
 
+async function fetchWithTimeout(url, options, timeoutMs = GAS_FETCH_TIMEOUT_MS) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...(options || {}), signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 // ============================================================================
-// WEB CRYPTO HELPERS (AES-256-GCM, HMAC-SHA256, SALTED PASSWORD HASH)
+// WEB CRYPTO HELPERS (CACHED AES-256-GCM, HMAC-SHA256, SALTED PASSWORD HASH)
 // ============================================================================
 function bytesToBase64Url(bytes) {
   let bin = "";
@@ -81,20 +100,26 @@ function base64UrlToBytes(b64url) {
 }
 
 async function deriveAesKey(secret) {
+  if (MEM.aesKeys[secret]) return MEM.aesKeys[secret];
   const enc = new TextEncoder();
   const digest = await crypto.subtle.digest("SHA-256", enc.encode("AES::" + secret));
-  return crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  const key = await crypto.subtle.importKey("raw", digest, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  MEM.aesKeys[secret] = key;
+  return key;
 }
 
 async function deriveHmacKey(secret) {
+  if (MEM.hmacKeys[secret]) return MEM.hmacKeys[secret];
   const enc = new TextEncoder();
-  return crypto.subtle.importKey(
+  const key = await crypto.subtle.importKey(
     "raw",
     enc.encode("HMAC::" + secret),
     { name: "HMAC", hash: "SHA-256" },
     false,
     ["sign", "verify"]
   );
+  MEM.hmacKeys[secret] = key;
+  return key;
 }
 
 async function hashPassword(password, salt, secret) {
@@ -116,6 +141,8 @@ async function encryptVault(obj, secret) {
 
 async function decryptVault(token, secret) {
   if (!token || typeof token !== "string" || !token.startsWith("v1.")) return null;
+  const cacheKey = token.slice(0, 48) + ":" + token.length;
+  if (MEM.vaultCache[cacheKey]) return MEM.vaultCache[cacheKey];
   const parts = token.split(".");
   if (parts.length !== 3) return null;
   try {
@@ -123,7 +150,11 @@ async function decryptVault(token, secret) {
     const iv = base64UrlToBytes(parts[1]);
     const cipher = base64UrlToBytes(parts[2]);
     const plain = await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, cipher);
-    return JSON.parse(new TextDecoder().decode(plain));
+    const parsed = JSON.parse(new TextDecoder().decode(plain));
+    const cacheKeys = Object.keys(MEM.vaultCache);
+    if (cacheKeys.length > 60) delete MEM.vaultCache[cacheKeys[0]];
+    MEM.vaultCache[cacheKey] = parsed;
+    return parsed;
   } catch (e) {
     return null;
   }
@@ -500,8 +531,25 @@ async function unsealQuizForTeacher(sealedQuiz, secret) {
 }
 
 // ============================================================================
-// CLOUD PERSISTENCE BRIDGE (GOOGLE APPS SCRIPT v4.0 ATOMIC GRADE_OVERRIDES)
+// CLOUD PERSISTENCE BRIDGE (CLOUDFLARE EDGE CACHE + SWR + GAS v4.0)
+// Designed for 1,000++ concurrent students without GAS throttling / Load failed
 // ============================================================================
+function getEdgeCache() {
+  try {
+    return typeof caches !== "undefined" && caches && caches.default ? caches.default : null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function invalidateEdgeSnapshot() {
+  const cache = getEdgeCache();
+  if (!cache) return;
+  try {
+    await cache.delete(new Request(EDGE_SNAPSHOT_URL, { method: "GET" }));
+  } catch (e) {}
+}
+
 async function pushCloudKey(env, keyId, payloadObj) {
   const gasUrl = getGasUrl(env);
   if (!gasUrl || gasUrl === "OFFLINE") return false;
@@ -515,36 +563,116 @@ async function pushCloudKey(env, keyId, payloadObj) {
       graded_at_iso: payloadObj.updatedAt || nowIso
     }
   };
-  for (let attempt = 0; attempt < 2; attempt++) {
-    try {
-      const res = await fetch(gasUrl, {
+  try {
+    const res = await fetchWithTimeout(
+      gasUrl,
+      {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
         body: JSON.stringify(body),
         redirect: "follow"
-      });
-      if (res.ok) return true;
-    } catch (e) {
-      // retry once quietly
-    }
+      },
+      5200
+    );
+    return Boolean(res && res.ok);
+  } catch (e) {
+    return false;
   }
-  return false;
 }
 
-function scheduleCloudWrite(context, env, keyId, payloadObj) {
-  const p = pushCloudKey(env, keyId, payloadObj);
+function scheduleCloudWrite(context, env, keyId, payloadObj, opts) {
+  const options = opts || {};
+  const forceImmediate = options.immediate !== false;
+  const now = Date.now();
+
+  if (!forceImmediate) {
+    const prevAt = Number(MEM.lastCloudWrite[keyId] || 0);
+    if (now - prevAt < PLAYER_WRITE_THROTTLE_MS) {
+      return Promise.resolve(false);
+    }
+  }
+  MEM.lastCloudWrite[keyId] = now;
+
+  const isGlobalMeta =
+    keyId.startsWith("__QUIZ_ROOM_") ||
+    keyId === "__QUIZ_INDEX_V1__" ||
+    keyId === "__QUIZ_BANK_V1__" ||
+    keyId === "__QUIZ_TEACHERS_V1__";
+
+  const p = pushCloudKey(env, keyId, payloadObj).then(ok => {
+    if (ok && isGlobalMeta) return invalidateEdgeSnapshot().then(() => ok);
+    return ok;
+  });
+
   if (context && typeof context.waitUntil === "function") {
     context.waitUntil(p);
   }
   return p;
 }
 
+function applyOverridesSnapshot(overrides) {
+  if (!overrides || typeof overrides !== "object") return;
+
+  // 0. Teachers registry
+  const cloudTeachers = overrides["__QUIZ_TEACHERS_V1__"];
+  if (cloudTeachers && Array.isArray(cloudTeachers.teachers)) {
+    if (!MEM.teachersUpdatedAt || String(cloudTeachers.updatedAt || "") >= MEM.teachersUpdatedAt) {
+      MEM.teachers = cloudTeachers.teachers;
+      MEM.teachersUpdatedAt = String(cloudTeachers.updatedAt || "");
+    }
+  }
+
+  // 1. Bank
+  const cloudBank = overrides["__QUIZ_BANK_V1__"];
+  if (cloudBank && Array.isArray(cloudBank.quizzes)) {
+    if (!MEM.bankUpdatedAt || String(cloudBank.updatedAt || "") >= MEM.bankUpdatedAt) {
+      MEM.bank = cloudBank.quizzes;
+      MEM.bankUpdatedAt = String(cloudBank.updatedAt || "");
+    }
+  }
+
+  // 2. Room Index
+  const cloudIdx = overrides["__QUIZ_INDEX_V1__"];
+  if (cloudIdx && cloudIdx.rooms && typeof cloudIdx.rooms === "object") {
+    Object.keys(cloudIdx.rooms).forEach(pin => {
+      const inc = cloudIdx.rooms[pin];
+      const cur = MEM.roomIndex[pin];
+      if (!cur || String(inc.updatedAt || "") >= String(cur.updatedAt || "")) {
+        MEM.roomIndex[pin] = inc;
+      }
+    });
+  }
+
+  // 3. Rooms & Players
+  Object.keys(overrides).forEach(k => {
+    if (k.startsWith("__QUIZ_ROOM_") && k.endsWith("__")) {
+      const r = overrides[k];
+      if (r && r.pin) {
+        const cur = MEM.rooms[r.pin];
+        if (!cur || String(r.updatedAt || "") > String(cur.updatedAt || "")) {
+          MEM.rooms[r.pin] = r;
+        }
+      }
+    } else if (k.startsWith("__QUIZ_P_")) {
+      const p = overrides[k];
+      if (p && p.pin && p.playerId) {
+        const pk = `${p.pin}__${p.playerId}`;
+        const cur = MEM.players[pk];
+        if (!cur || Number(p.revision || 0) > Number(cur.revision || 0)) {
+          MEM.players[pk] = p;
+        }
+      }
+    }
+  });
+}
+
 async function hydrateFromCloud(env, secret, force = false) {
   const now = Date.now();
-  if (!force && MEM.hydratedAt > 0 && now - MEM.hydratedAt < CLOUD_TTL_MS) {
+  const ttl = force ? TEACHER_CLOUD_TTL_MS : CLOUD_TTL_MS;
+  if (MEM.hydratedAt > 0 && now - MEM.hydratedAt < ttl) {
     return;
   }
-  if (MEM.hydratingPromise && !force) {
+  if (MEM.hydratingPromise) {
     return MEM.hydratingPromise;
   }
 
@@ -552,69 +680,54 @@ async function hydrateFromCloud(env, secret, force = false) {
     const gasUrl = getGasUrl(env);
     if (gasUrl && gasUrl !== "OFFLINE") {
       try {
-        const sep = gasUrl.includes("?") ? "&" : "?";
-        const res = await fetch(gasUrl + sep + "t=" + now, {
-          method: "GET",
-          redirect: "follow"
-        });
-        if (res.ok) {
-          const json = await res.json();
-          const overrides = (json && json.portalDb && json.portalDb.gradeOverrides) || {};
+        const cache = getEdgeCache();
+        const cacheReq = new Request(EDGE_SNAPSHOT_URL, { method: "GET" });
+        let overrides = null;
 
-          // 0. Teachers registry
-          const cloudTeachers = overrides["__QUIZ_TEACHERS_V1__"];
-          if (cloudTeachers && Array.isArray(cloudTeachers.teachers)) {
-            if (!MEM.teachersUpdatedAt || String(cloudTeachers.updatedAt || "") >= MEM.teachersUpdatedAt) {
-              MEM.teachers = cloudTeachers.teachers;
-              MEM.teachersUpdatedAt = String(cloudTeachers.updatedAt || "");
-            }
-          }
-
-          // 1. Bank
-          const cloudBank = overrides["__QUIZ_BANK_V1__"];
-          if (cloudBank && Array.isArray(cloudBank.quizzes)) {
-            if (!MEM.bankUpdatedAt || String(cloudBank.updatedAt || "") >= MEM.bankUpdatedAt) {
-              MEM.bank = cloudBank.quizzes;
-              MEM.bankUpdatedAt = String(cloudBank.updatedAt || "");
-            }
-          }
-
-          // 2. Room Index
-          const cloudIdx = overrides["__QUIZ_INDEX_V1__"];
-          if (cloudIdx && cloudIdx.rooms && typeof cloudIdx.rooms === "object") {
-            Object.keys(cloudIdx.rooms).forEach(pin => {
-              const inc = cloudIdx.rooms[pin];
-              const cur = MEM.roomIndex[pin];
-              if (!cur || String(inc.updatedAt || "") >= String(cur.updatedAt || "")) {
-                MEM.roomIndex[pin] = inc;
-              }
-            });
-          }
-
-          // 3. Rooms & Players
-          Object.keys(overrides).forEach(k => {
-            if (k.startsWith("__QUIZ_ROOM_") && k.endsWith("__")) {
-              const r = overrides[k];
-              if (r && r.pin) {
-                const cur = MEM.rooms[r.pin];
-                if (!cur || String(r.updatedAt || "") > String(cur.updatedAt || "")) {
-                  MEM.rooms[r.pin] = r;
-                }
-              }
-            } else if (k.startsWith("__QUIZ_P_")) {
-              const p = overrides[k];
-              if (p && p.pin && p.playerId) {
-                const pk = `${p.pin}__${p.playerId}`;
-                const cur = MEM.players[pk];
-                if (!cur || Number(p.revision || 0) > Number(cur.revision || 0)) {
-                  MEM.players[pk] = p;
-                }
+        // Try Cloudflare Edge Cache first (shares 1 GAS fetch across all isolates for 6s)
+        if (!force && cache) {
+          try {
+            const cachedRes = await cache.match(cacheReq);
+            if (cachedRes && cachedRes.ok) {
+              const cachedJson = await cachedRes.json();
+              if (cachedJson && cachedJson.overrides) {
+                overrides = cachedJson.overrides;
               }
             }
-          });
+          } catch (e) {}
+        }
+
+        if (!overrides) {
+          const sep = gasUrl.includes("?") ? "&" : "?";
+          const res = await fetchWithTimeout(
+            gasUrl + sep + "t=" + now,
+            { method: "GET", redirect: "follow" },
+            GAS_FETCH_TIMEOUT_MS
+          );
+          if (res && res.ok) {
+            const json = await res.json();
+            overrides = (json && json.portalDb && json.portalDb.gradeOverrides) || {};
+            if (cache) {
+              try {
+                await cache.put(
+                  cacheReq,
+                  new Response(JSON.stringify({ overrides, cachedAt: Date.now() }), {
+                    headers: {
+                      "Content-Type": "application/json",
+                      "Cache-Control": "public, max-age=6"
+                    }
+                  })
+                );
+              } catch (e) {}
+            }
+          }
+        }
+
+        if (overrides) {
+          applyOverridesSnapshot(overrides);
         }
       } catch (e) {
-        // Continue gracefully with isolate memory if cloud temporarily unreachable
+        // Continue gracefully with isolate memory if cloud temporarily slow/unreachable
       }
     }
 
@@ -640,6 +753,28 @@ async function hydrateFromCloud(env, secret, force = false) {
     await MEM.hydratingPromise;
   } finally {
     MEM.hydratingPromise = null;
+  }
+}
+
+async function ensureHydratedSWR(context, env, secret, options) {
+  const opts = options || {};
+  const force = Boolean(opts.force);
+  const mustHavePin = opts.pin ? String(opts.pin) : "";
+  const now = Date.now();
+  const ttl = force ? TEACHER_CLOUD_TTL_MS : CLOUD_TTL_MS;
+
+  // Cold start OR requested room PIN missing from isolate memory -> must await once
+  if (MEM.hydratedAt === 0 || (mustHavePin && !MEM.rooms[mustHavePin])) {
+    await hydrateFromCloud(env, secret, Boolean(mustHavePin && !MEM.rooms[mustHavePin]));
+    return;
+  }
+
+  // Already warm in memory -> serve in <2ms, refresh asynchronously if stale!
+  if (now - MEM.hydratedAt >= ttl) {
+    const bg = hydrateFromCloud(env, secret, force);
+    if (context && typeof context.waitUntil === "function") {
+      context.waitUntil(bg);
+    }
   }
 }
 
@@ -824,10 +959,8 @@ function sanitizePlayerForStudent(room, player) {
   };
 }
 
-function buildPublicLobbyPeers(room) {
-  const players = getPlayersForRoom(room.pin).filter(p => p.status !== "kicked");
-  players.sort((a, b) => String(a.joinedAt || "").localeCompare(String(b.joinedAt || "")));
-  return players.map(p => ({
+function projectLobbyPeer(p) {
+  return {
     playerId: p.playerId,
     name: p.name,
     classCode: p.classCode,
@@ -836,7 +969,59 @@ function buildPublicLobbyPeers(room) {
     lobbyState: p.lobbyState || null,
     status: p.status,
     answeredCount: Number(p.answeredCount || 0)
-  }));
+  };
+}
+
+function getPublicLobbySnapshot(room, priorityPlayerId, maxPeers = 36) {
+  const pin = room.pin;
+  const now = Date.now();
+  const cached = MEM.lobbyTopCache[pin];
+
+  // Fast O(1) path for large rooms (> maxPeers) within 900ms window
+  if (cached && cached.total > maxPeers && now - cached.at < 900) {
+    let peers = cached.top;
+    if (priorityPlayerId && !peers.some(x => x.playerId === priorityPlayerId)) {
+      const selfObj = MEM.players[`${pin}__${priorityPlayerId}`];
+      if (selfObj && selfObj.status !== "kicked") {
+        peers = [projectLobbyPeer(selfObj), ...peers.slice(0, maxPeers - 1)];
+      }
+    }
+    return { peerCount: cached.total, peers };
+  }
+
+  const all = getPlayersForRoom(pin).filter(p => p.status !== "kicked");
+  const total = all.length;
+
+  if (total <= maxPeers) {
+    all.sort((a, b) => String(a.joinedAt || "").localeCompare(String(b.joinedAt || "")));
+    const projected = all.map(projectLobbyPeer);
+    MEM.lobbyTopCache[pin] = { at: now, total, top: projected };
+    return { peerCount: total, peers: projected };
+  }
+
+  // For 1,000++ concurrent students: cache top-36 most recently active classmates for 900ms
+  all.sort((a, b) => {
+    const aEmote = Number(a.lobbyState?.emoteAt || 0);
+    const bEmote = Number(b.lobbyState?.emoteAt || 0);
+    if (bEmote !== aEmote) return bEmote - aEmote;
+    return String(b.joinedAt || "").localeCompare(String(a.joinedAt || ""));
+  });
+
+  const top = all.slice(0, maxPeers).map(projectLobbyPeer);
+  MEM.lobbyTopCache[pin] = { at: now, total, top };
+
+  let peers = top;
+  if (priorityPlayerId && !peers.some(x => x.playerId === priorityPlayerId)) {
+    const selfObj = MEM.players[`${pin}__${priorityPlayerId}`];
+    if (selfObj && selfObj.status !== "kicked") {
+      peers = [projectLobbyPeer(selfObj), ...peers.slice(0, maxPeers - 1)];
+    }
+  }
+  return { peerCount: total, peers };
+}
+
+function buildPublicLobbyPeers(room, priorityPlayerId) {
+  return getPublicLobbySnapshot(room, priorityPlayerId, 36).peers;
 }
 
 // ============================================================================
@@ -845,8 +1030,10 @@ function buildPublicLobbyPeers(room) {
 async function verifyGoogleIdToken(idToken) {
   if (!idToken || typeof idToken !== "string") return null;
   try {
-    const res = await fetch(
-      "https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(idToken)
+    const res = await fetchWithTimeout(
+      "https://oauth2.googleapis.com/tokeninfo?id_token=" + encodeURIComponent(idToken),
+      {},
+      4000
     );
     if (!res.ok) return null;
     const info = await res.json();
@@ -914,15 +1101,14 @@ export async function onRequestGet(context) {
     return jsonResp({
       status: "ok",
       service: "RuangKuis SMK Bina Bangsa (Multi-Teacher Live Engine)",
-      version: "2.0.0",
+      version: "2.1.0",
       serverTime: new Date().toISOString()
     });
   }
 
-  await hydrateFromCloud(env, secret, false);
-
   if (action === "room_lookup") {
     const pin = String(url.searchParams.get("pin") || "").replace(/\D/g, "");
+    await ensureHydratedSWR(context, env, secret, { pin });
     const room = MEM.rooms[pin];
     if (!room) {
       return jsonResp({ status: "error", message: "Kode ruang kuis tidak ditemukan. Periksa 6 digit kode dari Guru." }, 404);
@@ -959,13 +1145,18 @@ export async function onRequestPost(context) {
   }
 
   const action = String(body.action || "").trim();
-  await hydrateFromCloud(env, secret, action.startsWith("teacher_"));
+  const reqPin = String(body.pin || "").replace(/\D/g, "");
+  const isTeacherAction = action.startsWith("teacher_");
+  await ensureHydratedSWR(context, env, secret, {
+    force: isTeacherAction,
+    pin: reqPin
+  });
 
   // --------------------------------------------------------------------------
   // 1A. STUDENT QUICK JOIN (NO GMAIL REQUIRED: CODE + NAME + CLASS + ABSEN + AVATAR)
   // --------------------------------------------------------------------------
   if (action === "student_quick_join") {
-    const pin = String(body.pin || "").replace(/\D/g, "");
+    const pin = reqPin;
     const room = MEM.rooms[pin];
     if (!room) {
       return jsonResp({ status: "error", message: "Kode ruang " + (pin || "") + " tidak ditemukan. Periksa kembali 6 digit kode dari Guru." }, 404);
@@ -1037,8 +1228,8 @@ export async function onRequestPost(context) {
       if (room.status === "ended") {
         return jsonResp({ status: "error", message: "Sesi ruang kuis ini sudah ditutup oleh Guru." }, 403);
       }
-      const initialX = 12 + (fnv1aHash(playerId + "X") % 76);
-      const initialY = 26 + (fnv1aHash(playerId + "Y") % 58);
+      const initialX = 18 + (fnv1aHash(playerId + "X") % 64);
+      const initialY = 64 + (fnv1aHash(playerId + "Y") % 28);
       player = {
         pin,
         playerId,
@@ -1074,11 +1265,13 @@ export async function onRequestPost(context) {
         updatedAt: nowIso
       };
       MEM.players[pk] = player;
+      if (MEM.lobbyTopCache[pin]) MEM.lobbyTopCache[pin].total += 1;
     }
 
-    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
+    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player, { immediate: true });
     const receiptToken = await signToken({ pin, player }, secret);
     const canSendQuestions = room.status === "live" && player.status === "playing";
+    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, 36);
 
     return jsonResp({
       status: "ok",
@@ -1094,7 +1287,8 @@ export async function onRequestPost(context) {
         startedAt: room.startedAt || null,
         currentQuestionIndex: room.currentQuestionIndex || 0,
         settings: room.settings,
-        peers: buildPublicLobbyPeers(room)
+        peerCount: lobbySnap.peerCount,
+        peers: lobbySnap.peers
       },
       player: sanitizePlayerForStudent(room, player),
       questions: canSendQuestions ? buildStudentQuestionsView(room, player.playerId) : [],
@@ -1224,11 +1418,13 @@ export async function onRequestPost(context) {
         updatedAt: nowIso
       };
       MEM.players[pk] = player;
+      if (MEM.lobbyTopCache[pin]) MEM.lobbyTopCache[pin].total += 1;
     }
 
-    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
+    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player, { immediate: true });
     const receiptToken = await signToken({ pin, player }, secret);
     const canSendQuestions = room.status === "live" && player.status === "playing";
+    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, 36);
 
     return jsonResp({
       status: "ok",
@@ -1243,7 +1439,8 @@ export async function onRequestPost(context) {
         startedAt: room.startedAt || null,
         currentQuestionIndex: room.currentQuestionIndex || 0,
         settings: room.settings,
-        peers: buildPublicLobbyPeers(room)
+        peerCount: lobbySnap.peerCount,
+        peers: lobbySnap.peers
       },
       player: sanitizePlayerForStudent(room, player),
       questions: canSendQuestions ? buildStudentQuestionsView(room, player.playerId) : [],
@@ -1252,7 +1449,7 @@ export async function onRequestPost(context) {
   }
 
   // --------------------------------------------------------------------------
-  // 2B. STUDENT INTERACTIVE WAITING ROOM ACTION (MOVE / EMOTE / WAVE)
+  // 2B. STUDENT INTERACTIVE WAITING ROOM ACTION (MOVE / EMOTE / WAVE - MEMORY ONLY)
   // --------------------------------------------------------------------------
   if (action === "player_lobby_action") {
     const sess = await verifyToken(body.sessionToken, secret);
@@ -1271,9 +1468,9 @@ export async function onRequestPost(context) {
       const emote = allowedEmotes.includes(body.emote) ? body.emote : (player.lobbyState?.emote || "wave");
       const message = String(body.message || "").trim().slice(0, 36);
       const curX = Number(player.lobbyState?.x ?? 50);
-      const curY = Number(player.lobbyState?.y ?? 55);
-      const nextX = typeof body.x === "number" ? Math.max(8, Math.min(92, Math.round(body.x))) : curX;
-      const nextY = typeof body.y === "number" ? Math.max(22, Math.min(86, Math.round(body.y))) : curY;
+      const curY = Number(player.lobbyState?.y ?? 76);
+      const nextX = typeof body.x === "number" ? Math.max(18, Math.min(82, Math.round(body.x))) : curX;
+      const nextY = typeof body.y === "number" ? Math.max(64, Math.min(92, Math.round(body.y))) : curY;
 
       player.lobbyState = {
         x: nextX,
@@ -1282,19 +1479,19 @@ export async function onRequestPost(context) {
         message,
         emoteAt: Date.now()
       };
-      player.revision = Number(player.revision || 0) + 1;
       player.updatedAt = new Date().toISOString();
-      scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
     }
 
+    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, 36);
     return jsonResp({
       status: "ok",
-      peers: buildPublicLobbyPeers(room)
+      peerCount: lobbySnap.peerCount,
+      peers: lobbySnap.peers
     });
   }
 
   // --------------------------------------------------------------------------
-  // 3. STUDENT LIVE POLL / STATE SYNC
+  // 3. STUDENT LIVE POLL / STATE SYNC (LIGHTWEIGHT FOR 1,000++ STUDENTS)
   // --------------------------------------------------------------------------
   if (action === "player_sync") {
     const sess = await verifyToken(body.sessionToken, secret);
@@ -1339,11 +1536,14 @@ export async function onRequestPost(context) {
     }
 
     if (dirty) {
-      scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
+      scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player, {
+        immediate: player.status === "finished" || player.status === "locked"
+      });
     }
 
-    const canSendQuestions = room.status === "live" && player.status === "playing";
-    const receiptToken = await signToken({ pin, player }, secret);
+    const canSendQuestions = room.status === "live" && player.status === "playing" && !body.hasQuestions;
+    const receiptToken = dirty ? await signToken({ pin, player }, secret) : (body.receiptToken || await signToken({ pin, player }, secret));
+    const lobbySnap = room.status === "lobby" ? getPublicLobbySnapshot(room, player.playerId, 36) : { peerCount: 0, peers: [] };
 
     return jsonResp({
       status: "ok",
@@ -1358,10 +1558,11 @@ export async function onRequestPost(context) {
         startedAt: room.startedAt || null,
         currentQuestionIndex: room.currentQuestionIndex || 0,
         settings: room.settings,
-        peers: room.status === "lobby" ? buildPublicLobbyPeers(room) : []
+        peerCount: lobbySnap.peerCount,
+        peers: lobbySnap.peers
       },
       player: sanitizePlayerForStudent(room, player),
-      questions: canSendQuestions ? buildStudentQuestionsView(room, player.playerId) : [],
+      questions: canSendQuestions ? buildStudentQuestionsView(room, player.playerId) : undefined,
       receiptToken
     });
   }
@@ -1484,7 +1685,9 @@ export async function onRequestPost(context) {
     player.revision = Number(player.revision || 0) + 1;
     player.updatedAt = nowIso;
 
-    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
+    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player, {
+      immediate: player.status === "finished"
+    });
     const receiptToken = await signToken({ pin, player }, secret);
 
     const strict = !(room.settings && room.settings.strictNoReveal === false);
@@ -1563,7 +1766,7 @@ export async function onRequestPost(context) {
     player.revision = Number(player.revision || 0) + 1;
     player.updatedAt = nowIso;
 
-    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
+    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player, { immediate: true });
     const receiptToken = await signToken({ pin, player }, secret);
 
     return jsonResp({
@@ -2134,12 +2337,13 @@ export async function onRequestPost(context) {
     if (cmd === "start_room") {
       room.status = "live";
       room.startedAt = room.startedAt || nowIso;
+      // Update in-memory immediately without fanning out 1,000+ subrequests (Cloudflare limit is 50/request);
+      // persisted room.status guarantees cross-isolate reconciliation on student sync/submit.
       getPlayersForRoom(pin).forEach(p => {
         if (p.status === "lobby") {
           p.status = "playing";
           p.startedAt = p.startedAt || nowIso;
           p.revision = Number(p.revision || 0) + 1;
-          scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${p.playerId}__`, p);
         }
       });
     } else if (cmd === "end_room") {
@@ -2150,7 +2354,6 @@ export async function onRequestPost(context) {
           p.status = "finished";
           p.finishedAt = p.finishedAt || nowIso;
           p.revision = Number(p.revision || 0) + 1;
-          scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${p.playerId}__`, p);
         }
       });
     } else if (cmd === "reopen_room") {
@@ -2210,7 +2413,7 @@ export async function onRequestPost(context) {
 
       if (p) {
         applyRoomCommandToPlayer(room, p);
-        scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${p.playerId}__`, p);
+        scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${p.playerId}__`, p, { immediate: true });
       }
     } else {
       return jsonResp({ status: "error", message: "Perintah kontrol tidak dikenali." }, 400);
@@ -2226,6 +2429,7 @@ export async function onRequestPost(context) {
       pushCloudKey(env, `__QUIZ_ROOM_${pin}__`, room),
       pushCloudKey(env, "__QUIZ_INDEX_V1__", { rooms: MEM.roomIndex, updatedAt: nowIso })
     ]);
+    await invalidateEdgeSnapshot();
 
     return jsonResp({
       status: "ok",

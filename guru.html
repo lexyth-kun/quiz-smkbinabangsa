@@ -17,16 +17,17 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@600;700;800&family=Outfit:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/quiz.css?v=20261210d" />
+  <link rel="stylesheet" href="/quiz.css?v=20261210e" />
 
   <script src="/assets/bina-bangsa-seed.js?v=20261126a" defer></script>
   <script src="/assets/bina-bangsa-db.js?v=20261126a" defer></script>
   <script src="/assets/excel-report-exporter.js?v=20261210a" defer></script>
   <script src="/quiz-qrcode.js?v=20261210a" defer></script>
   <script src="/quiz-docx.js?v=20261210a" defer></script>
-  <script src="/quiz-characters.js?v=20261210c" defer></script>
-  <script src="/quiz-anticheat.js?v=20261210b" defer></script>
-  <script src="/quiz-app.js?v=20261210d" defer></script>
+  <script src="/quiz-audio.js?v=20261210e" defer></script>
+  <script src="/quiz-characters.js?v=20261210e" defer></script>
+  <script src="/quiz-anticheat.js?v=20261210e" defer></script>
+  <script src="/quiz-app.js?v=20261210e" defer></script>
 </head>
 <body data-screen="start" data-entry="guru">
   <!-- Inline SVG Icon Sprite (matching kuis-sas-pav.html crisp line geometry) -->
@@ -54,13 +55,14 @@
       <symbol id="i-BookOpen" viewBox="0 0 24 24"><path d="M12 7v14"/><path d="M3 18a1 1 0 0 1-1-1V4a1 1 0 0 1 1-1h5a4 4 0 0 1 4 4 4 4 0 0 1 4-4h5a1 1 0 0 1 1 1v13a1 1 0 0 1-1 1h-6a3 3 0 0 0-3 3 3 3 0 0 0-3-3z"/></symbol>
       <symbol id="i-LogOut" viewBox="0 0 24 24"><path d="m16 17 5-5-5-5"/><path d="M21 12H9"/><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/></symbol>
       <symbol id="i-X" viewBox="0 0 24 24"><path d="M18 6 6 18"/><path d="m6 6 12 12"/></symbol>
+      <symbol id="i-Music" viewBox="0 0 24 24"><path d="M9 18V5l12-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="18" cy="16" r="3"/></symbol>
     </defs>
   </svg>
 
   <!-- TOPBAR (Identical to kuis-sas-pav.html) -->
   <header class="top" id="appTopbar">
     <div class="container top-inner">
-      <a href="/guru" class="brand" id="brandHomeLink">
+      <a href="/" class="brand" id="brandHomeLink">
         <svg xmlns="http://www.w3.org/2000/svg" class="logo" viewBox="0 0 48 48" fill="none" aria-hidden="true">
           <defs>
             <linearGradient id="rkLogoTile" x1="10" y1="1" x2="39" y2="47" gradientUnits="userSpaceOnUse">
@@ -74,11 +76,19 @@
           <path d="M25 9 13.8 23.8c-.9 1.3-.4 2.6 1.3 2.6H22L20.3 35c-.3 1.5 1.5 2.3 2.5 1l11.3-15.4c.8-1.2.3-2.5-1.4-2.5H26l1.6-8.3c.3-1.6-1.5-2.2-2.6-.8Z" fill="white"/>
         </svg>
         <div class="wordmark">Ruang<span>Kuis</span></div>
-        <span class="school" id="brandDomainSub">Studio Guru · SMK Bina Bangsa</span>
+        <span class="school" id="brandDomainSub">SMK Bina Bangsa</span>
       </a>
 
       <nav class="tools" aria-label="Pengaturan RuangKuis">
-        <button type="button" class="tool" id="btnToggleSound" aria-pressed="true" aria-label="Aktifkan atau bisukan efek suara" title="Efek suara">
+        <button type="button" class="tool tool-music" id="btnToggleMusic" aria-pressed="true" aria-label="Nyalakan atau matikan musik Lo-Fi Jazz" title="Musik Lo-Fi Jazz">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" id="iconMusicSvg">
+            <path d="M9 18V5l12-2v13"></path>
+            <circle cx="6" cy="18" r="3"></circle>
+            <circle cx="18" cy="16" r="3"></circle>
+          </svg>
+          <span class="music-eq-bars" aria-hidden="true"><i></i><i></i><i></i></span>
+        </button>
+        <button type="button" class="tool" id="btnToggleSound" aria-pressed="true" aria-label="Aktifkan atau bisukan efek suara tombol" title="Efek suara tombol">
           <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" id="iconSoundSvg">
             <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
             <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
@@ -104,7 +114,7 @@
     <!-- ====================================================================== -->
     <!-- VIEW 1: STUDENT ENTRY (Exact kuis-sas-pav.html Hero + 2-Panel Layout)  -->
     <!-- ====================================================================== -->
-    <section id="viewStudentEntry" hidden aria-labelledby="entryHeading">
+    <section id="viewStudentEntry" aria-labelledby="entryHeading">
       <div class="hero">
         <div class="hero-fx" aria-hidden="true">
           <svg class="orbits" viewBox="0 0 720 320" fill="none" preserveAspectRatio="xMidYMid slice">
@@ -135,9 +145,9 @@
             Ruang Kuis<br><span>Semua</span> Mapel<svg class="accent" viewBox="0 0 52 51" fill="none" aria-hidden="true"><path d="M6 21 13 4M19 27 38 15M21 39l21 2" stroke="currentColor" stroke-width="5" stroke-linecap="round"/></svg>
           </h1>
           <div class="meta">
-            <span><svg class="ico" aria-hidden="true"><use href="#i-Shuffle"></use></svg>Urutan soal acak</span>
+            <span><svg class="ico" aria-hidden="true"><use href="#i-BookOpen"></use></svg>Semua mata pelajaran</span>
             <span><svg class="ico" aria-hidden="true"><use href="#i-Users"></use></svg>Ruang tunggu karakter</span>
-            <span><svg class="ico" aria-hidden="true"><use href="#i-ShieldCheck"></use></svg>Pengawas anti-curang</span>
+            <span><svg class="ico" aria-hidden="true"><use href="#i-Zap"></use></svg>Masuk cepat tanpa Gmail</span>
           </div>
         </div>
 
@@ -193,7 +203,7 @@
           <div class="head">
             <span class="badge-icon"><svg class="ico" aria-hidden="true"><use href="#i-Layers"></use></svg></span>
             <h2 id="howTitle">Alur pengerjaan kuis</h2>
-            <span class="count">4 tahap</span>
+            <span class="count">3 tahap</span>
           </div>
 
           <div class="topic-list">
@@ -219,30 +229,20 @@
 
             <details class="topic-row">
               <summary>
-                <span class="thumb t2"><svg class="ico" aria-hidden="true"><use href="#i-Shuffle"></use></svg></span>
-                <span>Soal acak &amp; jeda antar soal</span>
+                <span class="thumb t2"><svg class="ico" aria-hidden="true"><use href="#i-Play"></use></svg></span>
+                <span>Kerjakan soal hingga selesai</span>
                 <span class="total">Tahap 3</span>
                 <svg class="ico i-chev" aria-hidden="true"><use href="#i-ChevronDown"></use></svg>
               </summary>
-              <p>Urutan soal dan pilihan jawaban diacak berbeda untuk tiap siswa. Layar hanya menampilkan soal dan pilihan jawaban, diikuti jeda singkat sebelum lanjut ke nomor berikutnya.</p>
-            </details>
-
-            <details class="topic-row">
-              <summary>
-                <span class="thumb t3"><svg class="ico" aria-hidden="true"><use href="#i-ShieldCheck"></use></svg></span>
-                <span>Pengawas layar &amp; rekap nilai</span>
-                <span class="total">Tahap 4</span>
-                <svg class="ico i-chev" aria-hidden="true"><use href="#i-ChevronDown"></use></svg>
-              </summary>
-              <p>Sistem mencatat langsung ke layar Guru jika peserta membuka tab lain, keluar dari browser, atau memperkecil jendela. Hasil akhir tersimpan rapi di tabel nilai Guru.</p>
+              <p>Begitu kuis dimulai, baca setiap pertanyaan dengan tenang, pilih jawaban terbaik sebelum waktu habis, dan hasil pengerjaan akan tersimpan otomatis.</p>
             </details>
           </div>
         </section>
       </div>
 
       <div class="bottom-row">
-        <span><svg class="ico" aria-hidden="true"><use href="#i-Shuffle"></use></svg> Urutan soal dan opsi A sampai E diacak unik per peserta di server.</span>
-        <span><svg class="ico" aria-hidden="true"><use href="#i-ShieldCheck"></use></svg> Pengawas layar anti-curang aktif otomatis selama kuis berlangsung.</span>
+        <span><svg class="ico" aria-hidden="true"><use href="#i-QrCode"></use></svg> Siapkan kode ruang 6 digit atau pindai QR dari layar Guru.</span>
+        <span><svg class="ico" aria-hidden="true"><use href="#i-Music"></use></svg> Nyalakan musik Lo-Fi Jazz di pojok kanan atas untuk suasana belajar yang tenang.</span>
       </div>
     </section>
 
@@ -592,7 +592,7 @@
     <!-- ====================================================================== -->
     <!-- VIEW 7: MULTI-TEACHER STUDIO (AUTH, WORD IMPORT, LIVE, RESULTS TABLE)  -->
     <!-- ====================================================================== -->
-    <section id="viewTeacherStudio" aria-labelledby="teacherStudioHeading">
+    <section id="viewTeacherStudio" hidden aria-labelledby="teacherStudioHeading">
       <!-- Multi-Teacher Login / Register Gate -->
       <div id="teacherAuthGate" class="panel" style="max-width:520px; margin:16px auto;" hidden>
         <div class="head" style="margin-bottom:16px;">
@@ -833,9 +833,42 @@
   </main>
 
   <footer class="site-footer">
-    <div class="container site-footer-inner">
-      <span><strong>RuangKuis</strong> · SMK Bina Bangsa · Semua Guru &amp; Mata Pelajaran</span>
-      <span>Domain Resmi: <strong>quiz.smkbinabangsa.biz.id</strong></span>
+    <div class="container">
+      <div class="footer-main">
+        <div class="footer-brand">
+          <div class="footer-logo-row">
+            <svg xmlns="http://www.w3.org/2000/svg" class="footer-logo" viewBox="0 0 48 48" fill="none" aria-hidden="true">
+              <rect x="4" y="5" width="39" height="38" rx="12" transform="rotate(-9 23 24)" fill="#4a21bf"/>
+              <rect x="5" y="3" width="39" height="37" rx="11.8" transform="rotate(-9 23 24)" fill="url(#rkLogoTile)"/>
+              <path d="M25 9 13.8 23.8c-.9 1.3-.4 2.6 1.3 2.6H22L20.3 35c-.3 1.5 1.5 2.3 2.5 1l11.3-15.4c.8-1.2.3-2.5-1.4-2.5H26l1.6-8.3c.3-1.6-1.5-2.2-2.6-.8Z" fill="white"/>
+            </svg>
+            <div>
+              <div class="footer-wordmark">Ruang<span>Kuis</span></div>
+              <div class="footer-school">SMK Bina Bangsa</div>
+            </div>
+          </div>
+          <p class="footer-desc">
+            Platform kuis kelas live untuk semua guru dan mata pelajaran. Cepat, fokus, dan nyaman di Android, iOS, tablet, maupun laptop.
+          </p>
+        </div>
+
+        <div class="footer-meta-col">
+          <div class="footer-pills" aria-label="Keunggulan platform">
+            <span class="footer-pill"><svg class="ico" aria-hidden="true"><use href="#i-BookOpen"></use></svg>Semua Mata Pelajaran</span>
+            <span class="footer-pill"><svg class="ico" aria-hidden="true"><use href="#i-Users"></use></svg>Ruang Tunggu Live</span>
+            <span class="footer-pill"><svg class="ico" aria-hidden="true"><use href="#i-Zap"></use></svg>Tanpa Login Gmail</span>
+          </div>
+          <div class="footer-domain-chip">
+            <span class="footer-status-dot" aria-hidden="true"></span>
+            <span class="mono">quiz.smkbinabangsa.biz.id</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="footer-bar">
+        <span>&copy; 2026 SMK Bina Bangsa · RuangKuis Kelas Live</span>
+        <span>Dirancang untuk kenyamanan ujian kelas bersama</span>
+      </div>
     </div>
   </footer>
 
@@ -882,11 +915,10 @@
         </button>
       </div>
       <ol style="padding-left:20px; display:flex; flex-direction:column; gap:9px; font-size:14px; line-height:1.6;">
-        <li><strong>Untuk Siswa:</strong> Masukkan 6 digit kode ruang dari Guru (atau pindai QR), isi Nama Lengkap, Kelas, dan Nomor Absen, lalu kustomisasi karakter berseragam putih dan celana abu-abu.</li>
+        <li><strong>Masuk Ruang:</strong> Masukkan 6 digit kode ruang dari Guru (atau pindai QR), lalu isi Nama Lengkap, Kelas, Nomor Absen, dan pilih gaya karaktermu.</li>
         <li><strong>Ruang Tunggu:</strong> Tunggu hingga Guru menekan tombol Mulai Kuis. Sambil menunggu, gerakkan karaktermu dan sapa teman sekelas di panggung ruang tunggu.</li>
-        <li><strong>Saat Mengerjakan:</strong> Urutan soal dan opsi A sampai E diacak berbeda untuk tiap siswa. Setelah menjawab, terdapat jeda singkat sebelum lanjut ke soal berikutnya.</li>
-        <li><strong>Pengawasan Layar:</strong> Dilarang membuka tab lain, keluar dari Chrome/aplikasi, memperkecil layar, atau memakai split-screen. Pelanggaran langsung tercatat di layar Guru.</li>
-        <li id="guideTeacherItem"><strong>Untuk Guru (/guru):</strong> Daftar akun guru Anda sendiri di Studio Guru, buat soal manual 1 per 1 atau impor langsung dari file Word (.docx), lalu pantau hasil akhir pada tabel nilai.</li>
+        <li><strong>Kerjakan Kuis:</strong> Jawab setiap soal dengan fokus sampai selesai, dan tetap berada di halaman kuis selama pengerjaan berlangsung.</li>
+        <li id="guideTeacherItem" hidden><strong>Untuk Guru (/guru):</strong> Masuk atau daftar akun guru Anda, buat soal manual 1 per 1 atau impor langsung dari file Word (.docx), lalu pantau hasil akhir pada tabel nilai.</li>
       </ol>
       <button type="button" class="btn primary wide" data-close-modal="modalGuide" style="margin-top:18px;">Mengerti</button>
     </div>

@@ -43,6 +43,7 @@
     mode: "student",
     theme: "light",
     soundOn: true,
+    musicOn: true,
     clientKey: getOrCreateClientKey(),
 
     // Student state
@@ -67,7 +68,10 @@
     intermissionTimerId: null,
     submittingAnswer: false,
     studentPollTimer: null,
+    studentPollInFlight: false,
+    studentPollFailures: 0,
     countdownShownForPin: "",
+    finishedFanfareForPin: "",
     inCountdown: false,
     studentLobbyStage: null,
 
@@ -92,6 +96,7 @@
     activeTeacherPin: "",
     activeRoomDetail: null,
     teacherPollTimer: null,
+    teacherPollInFlight: false,
     teacherLobbyStage: null,
     builderQuestions: [],
     docxDraft: null, // parsed Word result awaiting confirmation
@@ -197,62 +202,11 @@
     el.hidden = false;
   }
 
-  let audioCtx = null;
-  function playTone(kind) {
+  function playTone(kind, meta) {
     if (!state.soundOn) return;
-    try {
-      const Ctx = window.AudioContext || window.webkitAudioContext;
-      if (!Ctx) return;
-      if (!audioCtx) audioCtx = new Ctx();
-      if (audioCtx.state === "suspended") audioCtx.resume();
-
-      const now = audioCtx.currentTime;
-      const osc = audioCtx.createOscillator();
-      const gain = audioCtx.createGain();
-      osc.connect(gain);
-      gain.connect(audioCtx.destination);
-
-      if (kind === "lock" || kind === "correct") {
-        osc.type = "triangle";
-        osc.frequency.setValueAtTime(523, now);
-        osc.frequency.setValueAtTime(659, now + 0.07);
-        osc.frequency.setValueAtTime(784, now + 0.14);
-        gain.gain.setValueAtTime(0.11, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
-        osc.start(now);
-        osc.stop(now + 0.26);
-      } else if (kind === "wrong") {
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(310, now);
-        osc.frequency.setValueAtTime(240, now + 0.11);
-        gain.gain.setValueAtTime(0.12, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
-        osc.start(now);
-        osc.stop(now + 0.25);
-      } else if (kind === "tick") {
-        osc.type = "sine";
-        osc.frequency.setValueAtTime(460, now);
-        gain.gain.setValueAtTime(0.09, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
-        osc.start(now);
-        osc.stop(now + 0.12);
-      } else if (kind === "go") {
-        osc.type = "triangle";
-        osc.frequency.setValueAtTime(784, now);
-        gain.gain.setValueAtTime(0.14, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
-        osc.start(now);
-        osc.stop(now + 0.29);
-      } else if (kind === "warn" || kind === "alarm") {
-        osc.type = "sawtooth";
-        osc.frequency.setValueAtTime(320, now);
-        osc.frequency.setValueAtTime(235, now + 0.15);
-        gain.gain.setValueAtTime(0.15, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
-        osc.start(now);
-        osc.stop(now + 0.38);
-      }
-    } catch (e) {}
+    if (window.RuangKuisAudio && typeof window.RuangKuisAudio.playSfx === "function") {
+      window.RuangKuisAudio.playSfx(kind, meta);
+    }
   }
 
   function applyTheme(theme) {
@@ -271,6 +225,25 @@
     }
   }
 
+  function applyMusicUI() {
+    const btn = $("btnToggleMusic");
+    if (!btn) return;
+    const isOn = Boolean(state.musicOn);
+    const isPlaying = Boolean(window.RuangKuisAudio && window.RuangKuisAudio.isMusicPlaying());
+    btn.setAttribute("aria-pressed", isOn ? "true" : "false");
+    btn.classList.toggle("is-playing", isOn && isPlaying);
+    btn.classList.toggle("is-muted", !isOn);
+    btn.title = isOn
+      ? (isPlaying ? "Musik Lo-Fi Jazz aktif (klik untuk matikan)" : "Musik Lo-Fi Jazz siap diputar")
+      : "Musik Lo-Fi Jazz mati (klik untuk nyalakan)";
+    const svg = $("iconMusicSvg");
+    if (svg) {
+      svg.innerHTML = isOn
+        ? `<path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle>`
+        : `<path d="M9 18V5l12-2v13"></path><circle cx="6" cy="18" r="3"></circle><circle cx="18" cy="16" r="3"></circle><line x1="3" y1="3" x2="21" y2="21"></line>`;
+    }
+  }
+
   function applySoundUI() {
     const btn = $("btnToggleSound");
     if (btn) btn.setAttribute("aria-pressed", state.soundOn ? "true" : "false");
@@ -282,26 +255,92 @@
   }
 
   // ==========================================================================
-  // API CLIENT
+  // RESILIENT API CLIENT (Timeout + Exponential Jittered Retry for 1,000++ Users)
   // ==========================================================================
-  async function apiPost(payload) {
+  function isRetryableNetworkError(err) {
+    if (!err) return false;
+    if (err.name === "AbortError") return true;
+    const status = Number(err.httpStatus || 0);
+    if (status === 429 || status === 502 || status === 503 || status === 504) return true;
+    const msg = String(err.message || "").toLowerCase();
+    return (
+      !status &&
+      (msg.includes("load failed") ||
+        msg.includes("failed to fetch") ||
+        msg.includes("networkerror") ||
+        msg.includes("network request failed") ||
+        msg.includes("abort") ||
+        msg.includes("timeout"))
+    );
+  }
+
+  function formatFriendlyNetworkError(err) {
+    if (err && err.httpStatus && err.message) return err.message;
+    return "Koneksi ke server sedang sibuk atau terputus sementara. Silakan coba lagi sebentar.";
+  }
+
+  async function fetchJsonWithRetry(url, fetchOpts, opts) {
+    const maxRetries = typeof (opts && opts.maxRetries) === "number" ? opts.maxRetries : 2;
+    const timeoutMs = (opts && opts.timeoutMs) || 10000;
+    let lastErr = null;
+
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+      const timer = controller ? setTimeout(() => controller.abort(), timeoutMs) : null;
+      try {
+        const res = await fetch(url, {
+          ...fetchOpts,
+          signal: controller ? controller.signal : undefined
+        });
+        if (timer) clearTimeout(timer);
+        const data = await res.json().catch(() => ({
+          status: "error",
+          message: "Server sedang sibuk. Coba ulangi sebentar."
+        }));
+        if (!res.ok && data.status !== "locked") {
+          const err = new Error(data.message || `Permintaan gagal (${res.status})`);
+          err.httpStatus = res.status;
+          err.payload = data;
+          throw err;
+        }
+        return data;
+      } catch (err) {
+        if (timer) clearTimeout(timer);
+        lastErr = err;
+        if (attempt < maxRetries && isRetryableNetworkError(err)) {
+          const jitter = Math.round(Math.random() * 260);
+          const delay = 320 * Math.pow(2, attempt) + jitter;
+          await new Promise(resolve => setTimeout(resolve, delay));
+          continue;
+        }
+        const wrapped = new Error(formatFriendlyNetworkError(err));
+        wrapped.httpStatus = err && err.httpStatus ? err.httpStatus : 0;
+        wrapped.payload = err && err.payload ? err.payload : null;
+        throw wrapped;
+      }
+    }
+
+    throw new Error(formatFriendlyNetworkError(lastErr));
+  }
+
+  async function apiGet(url, opts) {
+    return fetchJsonWithRetry(url, { method: "GET" }, opts);
+  }
+
+  async function apiPost(payload, opts) {
     const headers = { "Content-Type": "application/json" };
     if (state.teacher.token) {
       headers["X-Teacher-Token"] = state.teacher.token;
     }
-    const res = await fetch(API_URL, {
-      method: "POST",
-      headers,
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json().catch(() => ({ status: "error", message: "Respons server tidak valid." }));
-    if (!res.ok && data.status !== "locked") {
-      const err = new Error(data.message || `Permintaan gagal (${res.status})`);
-      err.httpStatus = res.status;
-      err.payload = data;
-      throw err;
-    }
-    return data;
+    return fetchJsonWithRetry(
+      API_URL,
+      {
+        method: "POST",
+        headers,
+        body: JSON.stringify(payload)
+      },
+      opts
+    );
   }
 
   function saveReceipt(pin, tok) {
@@ -819,19 +858,26 @@
 
     setGlobalBanner("Memeriksa kode ruang kuis " + formatPinDisplay(pin) + "...", false);
     try {
-      const res = await fetch(`${API_URL}?action=room_lookup&pin=${encodeURIComponent(pin)}`);
-      const data = await res.json();
+      const data = await apiGet(`${API_URL}?action=room_lookup&pin=${encodeURIComponent(pin)}`, {
+        maxRetries: 2,
+        timeoutMs: 9000
+      });
       setGlobalBanner("");
-      if (!res.ok || data.status !== "ok") {
-        showToast(data.message || "Kode ruang tidak ditemukan.");
+      if (!data || data.status !== "ok") {
+        showToast((data && data.message) || "Kode ruang tidak ditemukan.");
         return;
       }
       state.pendingPin = pin;
       state.room = data.room;
       openProfileCustomizationView(pin);
     } catch (err) {
+      if (err && err.httpStatus && err.httpStatus < 500) {
+        setGlobalBanner("");
+        showToast(err.message || "Kode ruang tidak ditemukan.");
+        return;
+      }
       setGlobalBanner(
-        "Gagal menghubungi server kuis: " + (err.message || "Periksa jaringan internet Anda."),
+        (err && err.message) || "Koneksi ke server kuis sedang sibuk sementara. Ketuk Coba Lagi.",
         true,
         () => handlePinJoinAttempt(pin)
       );
@@ -1117,28 +1163,74 @@
   // ==========================================================================
   // STUDENT INTERACTIVE WAITING ROOM, LIVE SYNC & FOCUSED ARENA
   // ==========================================================================
-  function startStudentPolling() {
-    stopStudentPolling();
-    state.studentPollTimer = setInterval(async () => {
+  function computeStudentPollDelayMs() {
+    const backoff = Math.min(6000, Number(state.studentPollFailures || 0) * 1400);
+    if (state.player && state.player.status === "locked") {
+      return 2800 + Math.round(Math.random() * 900) + backoff;
+    }
+    if (state.room && state.room.status === "live" && state.player && state.player.status === "playing") {
+      return 6500 + Math.round(Math.random() * 2500) + backoff;
+    }
+    return 2400 + Math.round(Math.random() * 1400) + backoff;
+  }
+
+  function scheduleNextStudentPoll() {
+    if (state.studentPollTimer) {
+      clearTimeout(state.studentPollTimer);
+      state.studentPollTimer = null;
+    }
+    if (state.mode !== "student" || !state.activePin || !state.student.sessionToken) return;
+    if (
+      (state.player && (state.player.status === "finished" || state.player.status === "kicked")) ||
+      (state.room && state.room.status === "ended")
+    ) {
+      return;
+    }
+
+    state.studentPollTimer = setTimeout(async () => {
+      state.studentPollTimer = null;
       if (state.mode !== "student" || !state.activePin || !state.student.sessionToken) return;
+      if (state.studentPollInFlight) {
+        scheduleNextStudentPoll();
+        return;
+      }
+      state.studentPollInFlight = true;
       try {
-        const res = await apiPost({
-          action: "player_sync",
-          pin: state.activePin,
-          sessionToken: state.student.sessionToken,
-          receiptToken: loadReceipt(state.activePin)
-        });
+        const res = await apiPost(
+          {
+            action: "player_sync",
+            pin: state.activePin,
+            sessionToken: state.student.sessionToken,
+            receiptToken: loadReceipt(state.activePin),
+            hasQuestions: Array.isArray(state.questions) && state.questions.length > 0
+          },
+          { maxRetries: 1, timeoutMs: 9000 }
+        );
+        state.studentPollFailures = 0;
         saveReceipt(state.activePin, res.receiptToken);
         applyIncomingStudentSync(res, false);
-      } catch (e) {}
-    }, 2000);
+      } catch (e) {
+        state.studentPollFailures = Math.min(5, Number(state.studentPollFailures || 0) + 1);
+      } finally {
+        state.studentPollInFlight = false;
+        scheduleNextStudentPoll();
+      }
+    }, computeStudentPollDelayMs());
+  }
+
+  function startStudentPolling() {
+    if (!state.studentPollTimer && !state.studentPollInFlight) {
+      scheduleNextStudentPoll();
+    }
   }
 
   function stopStudentPolling() {
     if (state.studentPollTimer) {
-      clearInterval(state.studentPollTimer);
+      clearTimeout(state.studentPollTimer);
       state.studentPollTimer = null;
     }
+    state.studentPollInFlight = false;
+    state.studentPollFailures = 0;
   }
 
   function applyIncomingStudentSync(res, isInitialJoin) {
@@ -1149,8 +1241,6 @@
       state.questions = res.questions;
     }
 
-    startStudentPolling();
-
     if (state.player.status === "kicked") {
       stopStudentPolling();
       state.activePin = "";
@@ -1160,6 +1250,7 @@
     }
 
     if (state.player.status === "locked") {
+      startStudentPolling();
       closeModal("modalProctorWarning");
       renderStudentLockedView();
       showView("viewStudentLocked");
@@ -1171,11 +1262,14 @@
     }
 
     if (state.player.status === "finished" || state.room.status === "ended") {
+      stopStudentPolling();
       state.questions = [];
       renderStudentFinishedView();
       showView("viewStudentFinished");
       return;
     }
+
+    startStudentPolling();
 
     if (state.room.status === "lobby") {
       renderStudentLobbyView();
@@ -1234,7 +1328,6 @@
           const emote = btn.getAttribute("data-lobby-emote");
           const msg = btn.getAttribute("data-lobby-msg");
           state.studentLobbyStage.triggerReaction(state.player.playerId, emote, msg);
-          playTone("tick");
           sendLobbyAction({ emote, message: msg });
         });
       });
@@ -1244,12 +1337,15 @@
   async function sendLobbyAction(payload) {
     if (!state.activePin || !state.student.sessionToken) return;
     try {
-      await apiPost({
-        action: "player_lobby_action",
-        pin: state.activePin,
-        sessionToken: state.student.sessionToken,
-        ...payload
-      });
+      await apiPost(
+        {
+          action: "player_lobby_action",
+          pin: state.activePin,
+          sessionToken: state.student.sessionToken,
+          ...payload
+        },
+        { maxRetries: 0, timeoutMs: 5000 }
+      );
     } catch (e) {}
   }
 
@@ -1264,11 +1360,20 @@
     $("lobbyMyClassAndAbsent").textContent = `${p.classCode} · No. Absen ${p.absentNumber || "-"}`;
 
     const peers = Array.isArray(r.peers) ? r.peers : [];
-    $("lobbyPeerCount").textContent = String(peers.length);
+    const totalPeerCount = Math.max(Number(r.peerCount || 0), peers.length);
+    $("lobbyPeerCount").textContent = String(totalPeerCount);
+
+    const maxStageActors = window.innerWidth <= 760 ? 22 : 34;
+    const stagePeers = peers.length > maxStageActors
+      ? [
+          ...peers.filter(x => x.playerId === p.playerId),
+          ...peers.filter(x => x.playerId !== p.playerId).slice(0, maxStageActors - 1)
+        ]
+      : peers;
 
     ensureStudentLobbyStage();
     if (state.studentLobbyStage) {
-      state.studentLobbyStage.syncPeers(peers, p.playerId);
+      state.studentLobbyStage.syncPeers(stagePeers, p.playerId);
     }
 
     const grid = $("studentLobbyPeersGrid");
@@ -1277,20 +1382,25 @@
       return;
     }
 
-    grid.innerHTML = peers
-      .map(peer => {
-        const isMe = peer.playerId === p.playerId;
-        return (
-          `<div class="peer-card ${isMe ? "is-me" : ""}">` +
-          window.QuizCharacters.renderSVG(peer.characterId, 42, true) +
-          `<div class="peer-meta">` +
-          `<div class="peer-name">${escapeHtml(peer.name)}${isMe ? " (Kamu)" : ""}</div>` +
-          `<div class="peer-class">${escapeHtml(peer.classCode)} · Absen ${escapeHtml(peer.absentNumber || "-")}</div>` +
-          `</div>` +
-          `</div>`
-        );
-      })
-      .join("");
+    const extraCount = Math.max(0, totalPeerCount - peers.length);
+    grid.innerHTML =
+      peers
+        .map(peer => {
+          const isMe = peer.playerId === p.playerId;
+          return (
+            `<div class="peer-card ${isMe ? "is-me" : ""}">` +
+            window.QuizCharacters.renderSVG(peer.characterId, 42, true) +
+            `<div class="peer-meta">` +
+            `<div class="peer-name">${escapeHtml(peer.name)}${isMe ? " (Kamu)" : ""}</div>` +
+            `<div class="peer-class">${escapeHtml(peer.classCode)} · Absen ${escapeHtml(peer.absentNumber || "-")}</div>` +
+            `</div>` +
+            `</div>`
+          );
+        })
+        .join("") +
+      (extraCount > 0
+        ? `<div class="peer-card" style="justify-content:center; text-align:center; background:var(--light); border-style:dashed;"><div class="peer-meta"><div class="peer-name">+${extraCount} siswa lainnya</div><div class="peer-class">Sudah berada di ruang tunggu</div></div></div>`
+        : "");
   }
 
   function runArenaCountdownThenStart() {
@@ -1710,6 +1820,10 @@
     const p = state.player || {};
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(() => {});
+    }
+    if (state.activePin && state.finishedFanfareForPin !== state.activePin) {
+      state.finishedFanfareForPin = state.activePin;
+      playTone("finish");
     }
     $("finishedAvatarBox").innerHTML = window.QuizCharacters.renderSVG(p.characterId || state.student.avatar, 54, true);
     $("finishedReceiptBadge").textContent = "BUKTI: " + (p.receiptCode || "TERSIMPAN");
@@ -2477,16 +2591,24 @@
   function startTeacherLivePolling() {
     stopTeacherLivePolling();
     if (state.activeTeacherPin) fetchActiveTeacherRoomDetail();
-    state.teacherPollTimer = setInterval(() => {
-      if (state.mode === "teacher" && state.teacherTab === "live" && state.activeTeacherPin) {
-        fetchActiveTeacherRoomDetail();
+    const tick = async () => {
+      if (state.mode !== "teacher" || state.teacherTab !== "live" || !state.activeTeacherPin) {
+        state.teacherPollTimer = null;
+        return;
       }
-    }, 2000);
+      if (!document.hidden) {
+        await fetchActiveTeacherRoomDetail();
+      }
+      if (state.mode === "teacher" && state.teacherTab === "live" && state.activeTeacherPin) {
+        state.teacherPollTimer = setTimeout(tick, 3200);
+      }
+    };
+    state.teacherPollTimer = setTimeout(tick, 3200);
   }
 
   function stopTeacherLivePolling() {
     if (state.teacherPollTimer) {
-      clearInterval(state.teacherPollTimer);
+      clearTimeout(state.teacherPollTimer);
       state.teacherPollTimer = null;
     }
   }
@@ -2517,15 +2639,22 @@
   }
 
   async function fetchActiveTeacherRoomDetail() {
-    if (!state.activeTeacherPin) return;
+    if (!state.activeTeacherPin || state.teacherPollInFlight) return;
+    state.teacherPollInFlight = true;
     try {
-      const res = await apiPost({
-        action: "teacher_room_detail",
-        pin: state.activeTeacherPin
-      });
+      const res = await apiPost(
+        {
+          action: "teacher_room_detail",
+          pin: state.activeTeacherPin
+        },
+        { maxRetries: 1, timeoutMs: 9000 }
+      );
       state.activeRoomDetail = res;
       renderActiveTeacherRoomDetail();
-    } catch (e) {}
+    } catch (e) {
+    } finally {
+      state.teacherPollInFlight = false;
+    }
   }
 
   function renderActiveTeacherRoomDetail() {
@@ -2632,9 +2761,17 @@
       $("teacherLobbyCount").textContent = String(players.length);
       $("teacherLobbyEmptyHint").textContent = players.length === 0
         ? `Menunggu siswa masuk menggunakan kode ${formatPinDisplay(room.pin)} atau memindai QR di atas...`
-        : "Karakter siswa bergerak dan saling menyapa. Tekan Mulai Kuis Sekarang di kanan atas jika seluruh siswa sudah hadir.";
+        : (players.length > 36
+            ? `Menampilkan 36 karakter terbaru dari total ${players.length} siswa agar panggung tetap ringan. Tekan Mulai Kuis Sekarang jika seluruh siswa sudah hadir.`
+            : "Karakter siswa bergerak dan saling menyapa. Tekan Mulai Kuis Sekarang di kanan atas jika seluruh siswa sudah hadir.");
       if (state.teacherLobbyStage) {
-        state.teacherLobbyStage.syncPeers(players, null);
+        const visiblePeers = players.length > 36
+          ? players
+              .slice()
+              .sort((a, b) => Number(b.lobbyState?.emoteAt || 0) - Number(a.lobbyState?.emoteAt || 0))
+              .slice(0, 36)
+          : players;
+        state.teacherLobbyStage.syncPeers(visiblePeers, null);
       }
       return;
     }
@@ -2686,10 +2823,21 @@
     });
   }
 
+  function formatViolationClock(iso) {
+    if (!iso) return "-";
+    try {
+      const d = new Date(iso);
+      if (!isNaN(d.getTime())) {
+        return d.toLocaleTimeString("id-ID", { hour12: false });
+      }
+    } catch (e) {}
+    return String(iso).slice(11, 19) || "-";
+  }
+
   function renderLiveProctorPanel(room, players) {
     const panel = $("liveSubPanelProctor");
     if (players.length === 0) {
-      panel.innerHTML = `<div class="empty-box"><h3>Belum Ada Peserta Terpantau</h3><p>Begitu siswa masuk dan mulai mengerjakan, setiap upaya pindah tab, keluar Chrome, atau memperkecil layar akan tampil real-time di sini.</p></div>`;
+      panel.innerHTML = `<div class="empty-box"><h3>Belum Ada Peserta Terpantau</h3><p>Begitu siswa masuk dan mulai mengerjakan, setiap pelanggaran spesifik seperti pindah tab, layar belah, atau keluar browser akan tampil real-time di sini.</p></div>`;
       return;
     }
 
@@ -2713,9 +2861,13 @@
     });
     recentIncidents.sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
 
-    const feedHtml = recentIncidents.length > 0
+    const latestInc = recentIncidents[0] || null;
+    const latestAway = latestInc && latestInc.awayMs >= 500
+      ? ` (${(latestInc.awayMs / 1000).toFixed(1)} detik di luar layar)`
+      : "";
+    const feedHtml = latestInc
       ? `<div class="state-banner state-banner-error" style="margin-bottom:14px;">` +
-        `<span><strong>Deteksi Kecurangan Terbaru:</strong> ${escapeHtml(recentIncidents[0].name)} (${escapeHtml(recentIncidents[0].classCode)}, Absen ${escapeHtml(recentIncidents[0].absentNumber)}) · ${escapeHtml(recentIncidents[0].label)} pukul ${escapeHtml(String(recentIncidents[0].at || "").slice(11, 19))}</span>` +
+        `<span><strong>Pelanggaran Terbaru:</strong> ${escapeHtml(latestInc.name)} (${escapeHtml(latestInc.classCode)}, Absen ${escapeHtml(latestInc.absentNumber)}) · <strong>${escapeHtml(latestInc.label)}</strong>${escapeHtml(latestAway)} pukul ${escapeHtml(formatViolationClock(latestInc.at))}</span>` +
         `</div>`
       : `<div class="state-banner" style="margin-bottom:14px;"><span>Seluruh peserta sedang dalam status jujur. Belum ada pelanggaran layar terdeteksi.</span></div>`;
 
@@ -2728,20 +2880,39 @@
       `</div>` +
       feedHtml +
       `<div class="table-scroll"><table class="data-table">` +
-      `<thead><tr><th>Absen</th><th>Peserta</th><th>Kelas</th><th>Progres</th><th>Status Kejujuran &amp; Jenis Kecurangan</th><th>Tindakan Guru</th></tr></thead>` +
+      `<thead><tr><th>Absen</th><th>Peserta</th><th>Kelas</th><th>Progres</th><th>Status &amp; Jenis Kecurangan Spesifik</th><th>Tindakan Guru</th></tr></thead>` +
       `<tbody>` +
       sorted
         .map(p => {
-          const lastV = p.violations && p.violations.length ? p.violations[p.violations.length - 1] : null;
+          const violations = Array.isArray(p.violations) ? p.violations : [];
+          const lastV = violations.length ? violations[violations.length - 1] : null;
           let badge = `<span class="tag tag-success">Aman (0 pelanggaran)</span>`;
           let rowCls = "";
           if (p.status === "locked") {
             badge = `<span class="tag tag-danger">TERKUNCI (${p.warningCount}x)</span>`;
             rowCls = "row-locked";
           } else if (p.warningCount > 0) {
-            badge = `<span class="tag tag-warning">Curang ${p.warningCount}x</span>`;
+            badge = `<span class="tag tag-warning">Pelanggaran ${p.warningCount}x</span>`;
             rowCls = "row-warned";
           }
+
+          // Group distinct violation labels cleanly when more than 1 occurred
+          let breakdownHtml = "";
+          if (violations.length > 1) {
+            const counts = new Map();
+            violations.forEach(v => {
+              const lbl = String(v.label || "Keluar dari layar kuis").trim();
+              counts.set(lbl, (counts.get(lbl) || 0) + 1);
+            });
+            const parts = Array.from(counts.entries()).map(([lbl, cnt]) =>
+              `<span class="proctor-cause-pill">${escapeHtml(lbl)}${cnt > 1 ? ` (${cnt}x)` : ""}</span>`
+            );
+            breakdownHtml = `<div style="display:flex; flex-wrap:wrap; gap:4px; margin-top:5px;">${parts.join("")}</div>`;
+          }
+
+          const lastAwayText = lastV && lastV.awayMs >= 500
+            ? ` · ${(lastV.awayMs / 1000).toFixed(1)} dtk`
+            : "";
 
           return (
             `<tr class="${rowCls}">` +
@@ -2749,14 +2920,14 @@
             `<td><div style="display:flex; align-items:center; gap:9px;">${window.QuizCharacters.renderSVG(p.characterId, 34, true)}<strong>${escapeHtml(p.name)}</strong></div></td>` +
             `<td>${escapeHtml(p.classCode)}</td>` +
             `<td class="mono">${p.answeredCount}/${p.totalQuestions}</td>` +
-            `<td>${badge}${lastV ? `<div style="font-size:12px; color:var(--ink); margin-top:4px; max-width:290px;"><strong>[${escapeHtml(String(lastV.at || "").slice(11, 19))}]</strong> ${escapeHtml(lastV.label)}</div>` : ""}</td>` +
+            `<td>${badge}${lastV ? `<div style="font-size:12.5px; color:var(--ink); margin-top:5px; max-width:320px; line-height:1.4;"><strong>[${escapeHtml(formatViolationClock(lastV.at))}]</strong> ${escapeHtml(lastV.label)}<span style="color:var(--soft);">${escapeHtml(lastAwayText)}</span></div>` : ""}${breakdownHtml}</td>` +
             `<td><div style="display:flex; gap:6px; flex-wrap:wrap;">` +
             (p.status === "locked"
               ? `<button type="button" class="btn btn-success compact" style="min-height:36px; font-size:12.5px;" data-proctor-cmd="unlock_player" data-pid="${escapeHtml(p.playerId)}">Buka Kunci</button>`
               : (p.status !== "finished"
                   ? `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-proctor-cmd="lock_player" data-pid="${escapeHtml(p.playerId)}">Kunci</button>`
                   : "")) +
-            `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-inspect-pid="${escapeHtml(p.playerId)}">Log (${p.violations.length})</button>` +
+            `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-inspect-pid="${escapeHtml(p.playerId)}">Log (${violations.length})</button>` +
             (p.status !== "finished"
               ? `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-proctor-cmd="force_finish_player" data-pid="${escapeHtml(p.playerId)}">Selesaikan</button>`
               : "") +
@@ -2983,7 +3154,7 @@
         p.violations
           .map(
             (v, idx) =>
-              `<li><strong>#${idx + 1} [${escapeHtml(String(v.at || "").slice(11, 19))}]</strong>: ${escapeHtml(v.label)}${v.awayMs ? ` (di luar layar ${(v.awayMs / 1000).toFixed(1)} detik)` : ""}</li>`
+              `<li><strong>#${idx + 1} [${escapeHtml(formatViolationClock(v.at))}]</strong>: ${escapeHtml(v.label)}${v.awayMs >= 500 ? ` (di luar layar ${(v.awayMs / 1000).toFixed(1)} detik)` : ""}</li>`
           )
           .join("") +
         `</ul>`;
@@ -3216,14 +3387,27 @@
       const savedTheme = localStorage.getItem(LS_THEME);
       if (savedTheme === "dark" || savedTheme === "light") state.theme = savedTheme;
 
-      const savedSound = localStorage.getItem(LS_SOUND);
-      if (savedSound === "off") state.soundOn = false;
-
       const savedStu = JSON.parse(localStorage.getItem(LS_STUDENT) || "null");
       if (savedStu && typeof savedStu === "object") {
         state.student = { ...state.student, ...savedStu };
       }
     } catch (e) {}
+
+    if (window.RuangKuisAudio) {
+      state.soundOn = window.RuangKuisAudio.isSfxOn();
+      state.musicOn = window.RuangKuisAudio.isMusicOn();
+      window.RuangKuisAudio.onChange(info => {
+        state.soundOn = Boolean(info.sfxOn);
+        state.musicOn = Boolean(info.musicOn);
+        applySoundUI();
+        applyMusicUI();
+      });
+    } else {
+      try {
+        const savedSound = localStorage.getItem(LS_SOUND);
+        if (savedSound === "off") state.soundOn = false;
+      } catch (e) {}
+    }
 
     if (window.QuizCharacters) {
       state.student.avatar = window.QuizCharacters.normalizeConfig(state.student.avatar);
@@ -3231,6 +3415,7 @@
 
     applyTheme(state.theme);
     applySoundUI();
+    applyMusicUI();
   }
 
   function bindEvents() {
@@ -3241,13 +3426,36 @@
       applyTheme(state.theme === "dark" ? "light" : "dark");
     });
 
+    const btnMusic = $("btnToggleMusic");
+    if (btnMusic) {
+      btnMusic.addEventListener("click", () => {
+        if (window.RuangKuisAudio) {
+          state.musicOn = window.RuangKuisAudio.toggleMusic();
+        } else {
+          state.musicOn = !state.musicOn;
+        }
+        applyMusicUI();
+        showToast(state.musicOn ? "Musik Lo-Fi Jazz lembut aktif." : "Musik Lo-Fi Jazz dimatikan.");
+      });
+    }
+
     $("btnToggleSound").addEventListener("click", () => {
-      state.soundOn = !state.soundOn;
-      try {
-        localStorage.setItem(LS_SOUND, state.soundOn ? "on" : "off");
-      } catch (e) {}
+      if (window.RuangKuisAudio) {
+        state.soundOn = window.RuangKuisAudio.toggleSfx();
+      } else {
+        state.soundOn = !state.soundOn;
+        try {
+          localStorage.setItem(LS_SOUND, state.soundOn ? "on" : "off");
+        } catch (e) {}
+      }
       applySoundUI();
-      showToast(state.soundOn ? "Efek suara aktif." : "Efek suara dibisukan.");
+      showToast(state.soundOn ? "Efek suara tombol aktif." : "Efek suara tombol dibisukan.");
+    });
+
+    document.addEventListener("visibilitychange", () => {
+      if (!document.hidden && state.mode === "teacher" && state.teacherTab === "live" && state.activeTeacherPin) {
+        fetchActiveTeacherRoomDetail();
+      }
     });
 
     // Student Entry & QR
@@ -3286,7 +3494,6 @@
       saveStudentLocal();
       renderAvatarCustomizerControls();
       updateProfileLivePreview();
-      playTone("tick");
     });
     $("btnBackToEntry").addEventListener("click", () => showView("viewStudentEntry"));
     $("formStudentProfile").addEventListener("submit", submitProfileAndEnterRoom);
