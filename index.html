@@ -17,7 +17,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@600;700;800&family=Outfit:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/quiz.css?v=20261210c" />
+  <link rel="stylesheet" href="/quiz.css?v=20261210d" />
 
   <script src="/assets/bina-bangsa-seed.js?v=20261126a" defer></script>
   <script src="/assets/bina-bangsa-db.js?v=20261126a" defer></script>
@@ -26,7 +26,7 @@
   <script src="/quiz-docx.js?v=20261210a" defer></script>
   <script src="/quiz-characters.js?v=20261210c" defer></script>
   <script src="/quiz-anticheat.js?v=20261210b" defer></script>
-  <script src="/quiz-app.js?v=20261210b" defer></script>
+  <script src="/quiz-app.js?v=20261210d" defer></script>
 </head>
 <body data-screen="start">
   <!-- Inline SVG Icon Sprite (matching kuis-sas-pav.html crisp line geometry) -->
@@ -77,33 +77,23 @@
         <span class="school" id="brandDomainSub">SMK Bina Bangsa</span>
       </a>
 
-      <nav class="tools" aria-label="Navigasi RuangKuis">
-        <div class="nav-mode-switch">
-          <button type="button" class="btn plain compact" id="btnNavStudent" aria-current="page">
-            Ruang Siswa
-          </button>
-          <button type="button" class="btn plain compact" id="btnNavTeacher">
-            Studio Guru
-          </button>
-        </div>
-        <div class="nav-util-group">
-          <button type="button" class="tool" id="btnToggleSound" aria-pressed="true" aria-label="Aktifkan atau bisukan efek suara" title="Efek suara">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" id="iconSoundSvg">
-              <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
-              <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
-              <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
-            </svg>
-          </button>
-          <button type="button" class="tool" id="btnToggleTheme" aria-pressed="false" aria-label="Ganti tema terang atau gelap" title="Tema Terang / Gelap">
-            <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" id="iconThemeSvg">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-            </svg>
-          </button>
-          <button type="button" class="btn plain compact btn-guide-trigger" id="btnOpenGuide" aria-label="Buka panduan RuangKuis" title="Panduan RuangKuis">
-            <svg class="ico" aria-hidden="true"><use href="#i-CircleHelp"></use></svg>
-            <span class="guide-label">Panduan</span>
-          </button>
-        </div>
+      <nav class="tools" aria-label="Pengaturan RuangKuis">
+        <button type="button" class="tool" id="btnToggleSound" aria-pressed="true" aria-label="Aktifkan atau bisukan efek suara" title="Efek suara">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" id="iconSoundSvg">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+            <path d="M19.07 4.93a10 10 0 0 1 0 14.14"></path>
+          </svg>
+        </button>
+        <button type="button" class="tool" id="btnToggleTheme" aria-pressed="false" aria-label="Ganti tema terang atau gelap" title="Tema Terang / Gelap">
+          <svg width="19" height="19" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" id="iconThemeSvg">
+            <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+          </svg>
+        </button>
+        <button type="button" class="btn plain compact btn-guide-trigger" id="btnOpenGuide" aria-label="Buka panduan RuangKuis" title="Panduan RuangKuis">
+          <svg class="ico" aria-hidden="true"><use href="#i-CircleHelp"></use></svg>
+          <span class="guide-label">Panduan</span>
+        </button>
       </nav>
     </div>
   </header>
@@ -252,10 +242,7 @@
 
       <div class="bottom-row">
         <span><svg class="ico" aria-hidden="true"><use href="#i-Shuffle"></use></svg> Urutan soal dan opsi A sampai E diacak unik per peserta di server.</span>
-        <button type="button" class="text-link" id="btnQuickOpenTeacher">
-          <svg class="ico" aria-hidden="true"><use href="#i-BookOpen"></use></svg>
-          Guru? Masuk atau Daftar Studio Guru
-        </button>
+        <span><svg class="ico" aria-hidden="true"><use href="#i-ShieldCheck"></use></svg> Pengawas layar anti-curang aktif otomatis selama kuis berlangsung.</span>
       </div>
     </section>
 
@@ -305,7 +292,7 @@
                 <label for="inputStudentName">Nama lengkap <em>*</em></label>
                 <div class="control">
                   <svg class="ico" aria-hidden="true"><use href="#i-UserRound"></use></svg>
-                  <input type="text" id="inputStudentName" list="rosterStudentNamesList" placeholder="Masukkan nama lengkap" maxlength="60" autocomplete="name" required />
+                  <input type="text" id="inputStudentName" data-rk-suggest="rosterStudentNamesList" placeholder="Masukkan nama lengkap" maxlength="60" autocomplete="off" required />
                   <datalist id="rosterStudentNamesList"></datalist>
                 </div>
               </div>
@@ -314,7 +301,7 @@
                 <label for="inputStudentClass">Kelas <em>*</em></label>
                 <div class="control">
                   <svg class="ico" aria-hidden="true"><use href="#i-GraduationCap"></use></svg>
-                  <input type="text" id="inputStudentClass" list="allClassesDatalist" placeholder="Mis. XI TKJ 1 / X DKV 2" maxlength="32" autocomplete="off" required />
+                  <input type="text" id="inputStudentClass" data-rk-suggest="allClassesDatalist" placeholder="Mis. XI TKJ 1 / X DKV 2" maxlength="32" autocomplete="off" required />
                   <datalist id="allClassesDatalist">
                     <option value="X DKV 1"></option><option value="X DKV 2"></option><option value="X DKV 3"></option>
                     <option value="XI DKV 1"></option><option value="XI DKV 2"></option><option value="XI DKV 3"></option>
@@ -648,7 +635,7 @@
             </div>
             <div class="field">
               <label for="regTeacherSubject">Mata Pelajaran Utama <em>*</em></label>
-              <input type="text" id="regTeacherSubject" list="allSubjectsDatalist" placeholder="Mis. Matematika" required />
+              <input type="text" id="regTeacherSubject" data-rk-suggest="allSubjectsDatalist" placeholder="Mis. Matematika" autocomplete="off" required />
             </div>
           </div>
           <div class="field">
@@ -899,7 +886,7 @@
         <li><strong>Ruang Tunggu:</strong> Tunggu hingga Guru menekan tombol Mulai Kuis. Sambil menunggu, gerakkan karaktermu dan sapa teman sekelas di panggung ruang tunggu.</li>
         <li><strong>Saat Mengerjakan:</strong> Urutan soal dan opsi A sampai E diacak berbeda untuk tiap siswa. Setelah menjawab, terdapat jeda singkat sebelum lanjut ke soal berikutnya.</li>
         <li><strong>Pengawasan Layar:</strong> Dilarang membuka tab lain, keluar dari Chrome/aplikasi, memperkecil layar, atau memakai split-screen. Pelanggaran langsung tercatat di layar Guru.</li>
-        <li><strong>Untuk Guru:</strong> Daftar akun guru Anda sendiri di Studio Guru, buat soal manual 1 per 1 atau impor langsung dari file Word (.docx), lalu pantau hasil akhir pada tabel nilai.</li>
+        <li id="guideTeacherItem" hidden><strong>Untuk Guru (/guru):</strong> Daftar akun guru Anda sendiri di Studio Guru, buat soal manual 1 per 1 atau impor langsung dari file Word (.docx), lalu pantau hasil akhir pada tabel nilai.</li>
       </ol>
       <button type="button" class="btn primary wide" data-close-modal="modalGuide" style="margin-top:18px;">Mengerti</button>
     </div>
@@ -1052,7 +1039,7 @@
           </div>
           <div class="field">
             <label for="builderQuizSubject">Mata Pelajaran (Bebas Semua Mapel) <em>*</em></label>
-            <input type="text" id="builderQuizSubject" list="allSubjectsDatalist" placeholder="Ketik atau pilih mata pelajaran" required />
+            <input type="text" id="builderQuizSubject" data-rk-suggest="allSubjectsDatalist" placeholder="Ketik atau pilih mata pelajaran" autocomplete="off" required />
           </div>
         </div>
 

@@ -333,20 +333,402 @@
   }
 
   // ==========================================================================
+  // UNIFIED RUANGKUIS UI DROPDOWNS (Matching kuis-sas-pav.html on all devices)
+  // ==========================================================================
+  const rkDropdown = {
+    menuEl: null,
+    activeAnchor: null,
+    activeCloseCb: null,
+    activeItems: [],
+    activeIndex: -1
+  };
+
+  function ensureDropdownPortal() {
+    if (rkDropdown.menuEl) return rkDropdown.menuEl;
+    const menu = document.createElement("div");
+    menu.className = "rk-dropdown-menu";
+    menu.setAttribute("role", "listbox");
+    menu.hidden = true;
+    document.body.appendChild(menu);
+    rkDropdown.menuEl = menu;
+
+    document.addEventListener("pointerdown", e => {
+      if (!rkDropdown.menuEl || rkDropdown.menuEl.hidden) return;
+      if (rkDropdown.menuEl.contains(e.target)) return;
+      if (rkDropdown.activeAnchor && rkDropdown.activeAnchor.contains(e.target)) return;
+      closeActiveDropdown();
+    });
+
+    window.addEventListener("resize", () => closeActiveDropdown());
+    window.addEventListener("scroll", e => {
+      if (!rkDropdown.menuEl || rkDropdown.menuEl.hidden) return;
+      if (e.target === rkDropdown.menuEl || (e.target && rkDropdown.menuEl.contains(e.target))) return;
+      closeActiveDropdown();
+    }, true);
+
+    return menu;
+  }
+
+  function closeActiveDropdown() {
+    if (!rkDropdown.menuEl || rkDropdown.menuEl.hidden) return;
+    rkDropdown.menuEl.hidden = true;
+    rkDropdown.menuEl.innerHTML = "";
+    if (typeof rkDropdown.activeCloseCb === "function") {
+      try {
+        rkDropdown.activeCloseCb();
+      } catch (e) {}
+    }
+    rkDropdown.activeAnchor = null;
+    rkDropdown.activeCloseCb = null;
+    rkDropdown.activeItems = [];
+    rkDropdown.activeIndex = -1;
+  }
+
+  function positionDropdownMenu(anchorEl) {
+    const menu = rkDropdown.menuEl;
+    if (!menu || !anchorEl) return;
+    const rect = anchorEl.getBoundingClientRect();
+    const vw = window.innerWidth || document.documentElement.clientWidth || 360;
+    const vh = window.innerHeight || document.documentElement.clientHeight || 640;
+    const pad = 10;
+    const menuWidth = Math.min(Math.max(rect.width, 180), vw - pad * 2);
+    const left = Math.max(pad, Math.min(rect.left, vw - menuWidth - pad));
+
+    menu.style.width = `${Math.round(menuWidth)}px`;
+    menu.style.left = `${Math.round(left)}px`;
+    menu.style.top = "0px";
+    menu.hidden = false;
+
+    const menuHeight = Math.min(menu.scrollHeight || 220, Math.min(276, Math.floor(vh * 0.44)));
+    const spaceBelow = vh - rect.bottom - pad;
+    const spaceAbove = rect.top - pad;
+
+    let top = rect.bottom + 6;
+    if (spaceBelow < Math.min(menuHeight, 150) && spaceAbove > spaceBelow) {
+      top = Math.max(pad, rect.top - menuHeight - 6);
+    }
+    menu.style.top = `${Math.round(top)}px`;
+  }
+
+  function openDropdownMenu({ anchorEl, items, selectedValue, onSelect, onClose, emptyText }) {
+    const menu = ensureDropdownPortal();
+    closeActiveDropdown();
+
+    rkDropdown.activeAnchor = anchorEl;
+    rkDropdown.activeCloseCb = onClose || null;
+    rkDropdown.activeItems = items;
+    rkDropdown.activeIndex = items.findIndex(it => it.value === selectedValue);
+
+    if (!items.length) {
+      if (!emptyText) return;
+      menu.innerHTML = `<div class="rk-dropdown-empty">${escapeHtml(emptyText)}</div>`;
+      positionDropdownMenu(anchorEl);
+      return;
+    }
+
+    const frag = document.createDocumentFragment();
+    items.forEach((it, idx) => {
+      const btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "rk-dropdown-option";
+      btn.setAttribute("role", "option");
+      const isSelected = it.value === selectedValue;
+      btn.setAttribute("aria-selected", isSelected ? "true" : "false");
+      if (idx === rkDropdown.activeIndex) btn.classList.add("is-active");
+      btn.innerHTML =
+        `<span style="min-width:0; overflow-wrap:anywhere;">${escapeHtml(it.label)}</span>` +
+        (isSelected
+          ? `<span class="rk-dropdown-check" aria-hidden="true"><svg class="ico"><use href="#i-Check"></use></svg></span>`
+          : "");
+      btn.addEventListener("pointerdown", e => e.preventDefault());
+      btn.addEventListener("click", () => {
+        onSelect(it.value, it.label);
+        closeActiveDropdown();
+      });
+      frag.appendChild(btn);
+    });
+
+    menu.innerHTML = "";
+    menu.appendChild(frag);
+    positionDropdownMenu(anchorEl);
+
+    const activeBtn = menu.querySelector(".rk-dropdown-option[aria-selected='true']");
+    if (activeBtn && typeof activeBtn.scrollIntoView === "function") {
+      activeBtn.scrollIntoView({ block: "nearest" });
+    }
+  }
+
+  function moveDropdownHighlight(delta) {
+    const menu = rkDropdown.menuEl;
+    if (!menu || menu.hidden || !rkDropdown.activeItems.length) return;
+    const opts = menu.querySelectorAll(".rk-dropdown-option");
+    if (!opts.length) return;
+    if (rkDropdown.activeIndex < 0) {
+      rkDropdown.activeIndex = delta > 0 ? 0 : opts.length - 1;
+    } else {
+      rkDropdown.activeIndex = (rkDropdown.activeIndex + delta + opts.length) % opts.length;
+    }
+    opts.forEach((el, i) => el.classList.toggle("is-active", i === rkDropdown.activeIndex));
+    const cur = opts[rkDropdown.activeIndex];
+    if (cur && typeof cur.scrollIntoView === "function") cur.scrollIntoView({ block: "nearest" });
+  }
+
+  function syncRkSelect(selectEl) {
+    if (!selectEl || !selectEl._rkTriggerLabel) return;
+    const selectedOpt = selectEl.options[selectEl.selectedIndex] || selectEl.options[0];
+    selectEl._rkTriggerLabel.textContent = selectedOpt ? selectedOpt.textContent : "Pilih...";
+    if (selectEl._rkTriggerBtn) {
+      selectEl._rkTriggerBtn.disabled = Boolean(selectEl.disabled);
+    }
+  }
+
+  function enhanceSelectElement(selectEl) {
+    if (!selectEl || selectEl.dataset.rkEnhanced === "1") {
+      syncRkSelect(selectEl);
+      return;
+    }
+    selectEl.dataset.rkEnhanced = "1";
+
+    const wrap = document.createElement("div");
+    wrap.className = "rk-select";
+    if (selectEl.closest(".table-toolbar-filters") || selectEl.classList.contains("live-room-select")) {
+      wrap.classList.add("is-compact", "is-inline");
+    }
+    if (selectEl.closest(".builder-q-card")) {
+      wrap.classList.add("is-builder", "is-inline");
+    }
+
+    const trigger = document.createElement("button");
+    trigger.type = "button";
+    trigger.className = "rk-select-trigger";
+    trigger.setAttribute("role", "combobox");
+    trigger.setAttribute("aria-haspopup", "listbox");
+    trigger.setAttribute("aria-expanded", "false");
+
+    const assocLabel = selectEl.id ? document.querySelector(`label[for="${CSS.escape(selectEl.id)}"]`) : null;
+    if (assocLabel) {
+      trigger.setAttribute("aria-label", assocLabel.textContent.replace(/\*/g, "").trim());
+    } else if (selectEl.getAttribute("aria-label")) {
+      trigger.setAttribute("aria-label", selectEl.getAttribute("aria-label"));
+    }
+
+    const labelSpan = document.createElement("span");
+    labelSpan.className = "rk-select-label";
+    trigger.appendChild(labelSpan);
+
+    const chev = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    chev.setAttribute("class", "ico rk-select-chev");
+    chev.setAttribute("aria-hidden", "true");
+    const useEl = document.createElementNS("http://www.w3.org/2000/svg", "use");
+    useEl.setAttribute("href", "#i-ChevronDown");
+    chev.appendChild(useEl);
+    trigger.appendChild(chev);
+
+    selectEl.parentNode.insertBefore(wrap, selectEl);
+    wrap.appendChild(selectEl);
+    wrap.appendChild(trigger);
+
+    selectEl.classList.add("rk-select-native");
+    selectEl.tabIndex = -1;
+    selectEl.setAttribute("aria-hidden", "true");
+    selectEl._rkTriggerBtn = trigger;
+    selectEl._rkTriggerLabel = labelSpan;
+
+    syncRkSelect(selectEl);
+
+    if (assocLabel) {
+      assocLabel.addEventListener("click", e => {
+        e.preventDefault();
+        trigger.focus();
+        trigger.click();
+      });
+    }
+
+    const openMenu = () => {
+      if (trigger.getAttribute("aria-expanded") === "true") {
+        closeActiveDropdown();
+        return;
+      }
+      const items = Array.from(selectEl.options).map(opt => ({
+        value: opt.value,
+        label: opt.textContent
+      }));
+      trigger.setAttribute("aria-expanded", "true");
+      openDropdownMenu({
+        anchorEl: wrap,
+        items,
+        selectedValue: selectEl.value,
+        onSelect: val => {
+          const changed = selectEl.value !== val;
+          selectEl.value = val;
+          syncRkSelect(selectEl);
+          if (changed) {
+            selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+          }
+          trigger.focus();
+        },
+        onClose: () => {
+          trigger.setAttribute("aria-expanded", "false");
+        }
+      });
+    };
+
+    trigger.addEventListener("click", openMenu);
+    trigger.addEventListener("keydown", e => {
+      const isOpen = trigger.getAttribute("aria-expanded") === "true";
+      if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+        e.preventDefault();
+        if (!isOpen) openMenu();
+        else moveDropdownHighlight(e.key === "ArrowDown" ? 1 : -1);
+      } else if (e.key === "Enter" || e.key === " ") {
+        if (isOpen && rkDropdown.activeIndex >= 0 && rkDropdown.activeItems[rkDropdown.activeIndex]) {
+          e.preventDefault();
+          const chosen = rkDropdown.activeItems[rkDropdown.activeIndex];
+          const changed = selectEl.value !== chosen.value;
+          selectEl.value = chosen.value;
+          syncRkSelect(selectEl);
+          closeActiveDropdown();
+          if (changed) selectEl.dispatchEvent(new Event("change", { bubbles: true }));
+        } else if (!isOpen && (e.key === "Enter" || e.key === " ")) {
+          e.preventDefault();
+          openMenu();
+        }
+      } else if (e.key === "Escape" && isOpen) {
+        e.preventDefault();
+        closeActiveDropdown();
+      }
+    });
+
+    selectEl.addEventListener("change", () => syncRkSelect(selectEl));
+
+    if (typeof MutationObserver !== "undefined") {
+      const mo = new MutationObserver(() => syncRkSelect(selectEl));
+      mo.observe(selectEl, { childList: true, subtree: true, attributes: true });
+    }
+  }
+
+  function enhanceSuggestInput(inputEl) {
+    if (!inputEl || inputEl.dataset.rkSuggestEnhanced === "1") return;
+    const listId = inputEl.getAttribute("data-rk-suggest");
+    if (!listId) return;
+    inputEl.dataset.rkSuggestEnhanced = "1";
+
+    let hostWrap = inputEl.closest(".control");
+    if (hostWrap) {
+      hostWrap.classList.add("rk-suggest-wrap");
+    } else {
+      hostWrap = document.createElement("div");
+      hostWrap.className = "rk-suggest-wrap";
+      inputEl.parentNode.insertBefore(hostWrap, inputEl);
+      hostWrap.appendChild(inputEl);
+    }
+
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "rk-suggest-toggle";
+    toggleBtn.setAttribute("aria-label", "Tampilkan pilihan daftar");
+    toggleBtn.setAttribute("aria-expanded", "false");
+    toggleBtn.tabIndex = -1;
+    toggleBtn.innerHTML = `<svg class="ico" aria-hidden="true"><use href="#i-ChevronDown"></use></svg>`;
+    hostWrap.appendChild(toggleBtn);
+
+    const getOptions = filterText => {
+      const dl = $(listId);
+      if (!dl) return [];
+      const q = String(filterText || "").trim().toLowerCase();
+      const all = Array.from(dl.querySelectorAll("option"))
+        .map(o => (o.value || o.textContent || "").trim())
+        .filter(Boolean);
+      const unique = Array.from(new Set(all));
+      const matched = q ? unique.filter(v => v.toLowerCase().includes(q)) : unique;
+      return matched.slice(0, 40).map(v => ({ value: v, label: v }));
+    };
+
+    const showSuggestions = showAll => {
+      const items = getOptions(showAll ? "" : inputEl.value);
+      if (!items.length) {
+        closeActiveDropdown();
+        return;
+      }
+      toggleBtn.setAttribute("aria-expanded", "true");
+      openDropdownMenu({
+        anchorEl: hostWrap,
+        items,
+        selectedValue: inputEl.value.trim(),
+        onSelect: val => {
+          inputEl.value = val;
+          inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+          inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+          inputEl.focus();
+        },
+        onClose: () => {
+          toggleBtn.setAttribute("aria-expanded", "false");
+        }
+      });
+    };
+
+    toggleBtn.addEventListener("pointerdown", e => e.preventDefault());
+    toggleBtn.addEventListener("click", () => {
+      if (toggleBtn.getAttribute("aria-expanded") === "true") {
+        closeActiveDropdown();
+      } else {
+        inputEl.focus();
+        showSuggestions(true);
+      }
+    });
+
+    inputEl.addEventListener("focus", () => {
+      const items = getOptions(inputEl.value);
+      if (items.length > 0) showSuggestions(false);
+    });
+    inputEl.addEventListener("input", () => showSuggestions(false));
+    inputEl.addEventListener("keydown", e => {
+      const isOpen = toggleBtn.getAttribute("aria-expanded") === "true";
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        if (!isOpen) showSuggestions(true);
+        else moveDropdownHighlight(1);
+      } else if (e.key === "ArrowUp" && isOpen) {
+        e.preventDefault();
+        moveDropdownHighlight(-1);
+      } else if (e.key === "Enter" && isOpen && rkDropdown.activeIndex >= 0 && rkDropdown.activeItems[rkDropdown.activeIndex]) {
+        e.preventDefault();
+        const chosen = rkDropdown.activeItems[rkDropdown.activeIndex];
+        inputEl.value = chosen.value;
+        inputEl.dispatchEvent(new Event("input", { bubbles: true }));
+        inputEl.dispatchEvent(new Event("change", { bubbles: true }));
+        closeActiveDropdown();
+      } else if (e.key === "Escape" && isOpen) {
+        e.preventDefault();
+        closeActiveDropdown();
+      }
+    });
+  }
+
+  function enhanceAllDropdowns(root) {
+    const scope = root || document;
+    scope.querySelectorAll("select").forEach(sel => enhanceSelectElement(sel));
+    scope.querySelectorAll("input[data-rk-suggest]").forEach(inp => enhanceSuggestInput(inp));
+  }
+
+  // ==========================================================================
   // MODAL HELPERS (FOCUS & ESCAPE ACCESSIBILITY R-32)
   // ==========================================================================
   let lastFocusedBeforeModal = null;
 
   function openModal(id) {
+    closeActiveDropdown();
     const el = $(id);
     if (!el) return;
     lastFocusedBeforeModal = document.activeElement;
     el.hidden = false;
-    const focusable = el.querySelector("input:not([type='hidden']), select, textarea, button");
+    enhanceAllDropdowns(el);
+    const focusable = el.querySelector("input:not([type='hidden']), button:not(.rk-suggest-toggle), textarea, select:not(.rk-select-native)");
     if (focusable) setTimeout(() => focusable.focus(), 20);
   }
 
   function closeModal(id) {
+    closeActiveDropdown();
     const el = $(id);
     if (!el) return;
     el.hidden = true;
@@ -359,7 +741,7 @@
   }
 
   // ==========================================================================
-  // VIEW ROUTER
+  // VIEW ROUTER (/ = Student Automatic, /guru = Teacher Studio)
   // ==========================================================================
   const ALL_VIEWS = [
     "viewStudentEntry",
@@ -371,7 +753,17 @@
     "viewTeacherStudio"
   ];
 
+  function isTeacherRoute() {
+    if (document.body && document.body.dataset && document.body.dataset.entry === "guru") return true;
+    const path = (window.location.pathname || "/").toLowerCase();
+    if (/(?:^|\/)(?:guru|host|studio)(?:\.html)?\/?$/i.test(path)) return true;
+    const params = new URLSearchParams(window.location.search);
+    const modeParam = (params.get("mode") || "").toLowerCase();
+    return modeParam === "guru" || modeParam === "host" || modeParam === "teacher";
+  }
+
   function showView(viewId) {
+    closeActiveDropdown();
     ALL_VIEWS.forEach(v => {
       const el = $(v);
       if (el) el.hidden = v !== viewId;
@@ -390,17 +782,7 @@
       stopIntermissionTimer();
     }
 
-    const navStu = $("btnNavStudent");
-    const navTea = $("btnNavTeacher");
-    if (viewId === "viewTeacherStudio") {
-      state.mode = "teacher";
-      navTea.setAttribute("aria-current", "page");
-      navStu.removeAttribute("aria-current");
-    } else {
-      state.mode = "student";
-      navStu.setAttribute("aria-current", "page");
-      navTea.removeAttribute("aria-current");
-    }
+    state.mode = viewId === "viewTeacherStudio" ? "teacher" : "student";
   }
 
   // ==========================================================================
@@ -1818,6 +2200,8 @@
         renderBuilderQuestions();
       });
     });
+
+    enhanceAllDropdowns(wrap);
   }
 
   async function handleSaveBuilderQuiz(e) {
@@ -2127,6 +2511,7 @@
         return `<option value="${escapeHtml(r.pin)}" ${r.pin === state.activeTeacherPin ? "selected" : ""}>PIN ${formatPinDisplay(r.pin)} · ${escapeHtml(r.quizTitle)} (${st})</option>`;
       })
       .join("");
+    enhanceSelectElement(sel);
 
     fetchActiveTeacherRoomDetail();
   }
@@ -2531,6 +2916,8 @@
     panel.querySelectorAll("[data-inspect-pid]").forEach(btn => {
       btn.addEventListener("click", () => openPlayerDetailModal(btn.getAttribute("data-inspect-pid")));
     });
+
+    enhanceAllDropdowns(panel);
   }
 
   function renderLiveItemAnalysisPanel(items) {
@@ -2847,17 +3234,7 @@
   }
 
   function bindEvents() {
-    // Topbar
-    $("btnNavStudent").addEventListener("click", () => {
-      stopTeacherLivePolling();
-      if (state.activePin && state.player && state.player.status === "lobby") {
-        showView("viewStudentLobby");
-      } else {
-        showView("viewStudentEntry");
-      }
-    });
-    $("btnNavTeacher").addEventListener("click", () => openTeacherStudioView());
-    $("btnQuickOpenTeacher").addEventListener("click", () => openTeacherStudioView());
+    // Topbar utility buttons (mode is route-based: / = student, /guru = teacher studio)
     $("btnOpenGuide").addEventListener("click", () => openModal("modalGuide"));
 
     $("btnToggleTheme").addEventListener("click", () => {
@@ -3123,6 +3500,11 @@
 
     document.addEventListener("keydown", e => {
       if (e.key === "Escape") {
+        if (rkDropdown.menuEl && !rkDropdown.menuEl.hidden) {
+          e.preventDefault();
+          closeActiveDropdown();
+          return;
+        }
         const openModals = Array.from(document.querySelectorAll(".modal-backdrop:not([hidden])")).filter(m => m.id !== "modalProctorWarning");
         if (openModals.length > 0) {
           e.preventDefault();
@@ -3150,16 +3532,25 @@
     });
   }
 
-  function handleInitialUrlParams() {
+  function handleInitialRoute() {
     const params = new URLSearchParams(window.location.search);
-    const modeParam = (params.get("mode") || "").toLowerCase();
-    const pinParam = extractPinFromInput(params.get("pin") || params.get("code") || params.get("room") || "");
+    const guideTeacherItem = $("guideTeacherItem");
 
-    if (modeParam === "guru" || modeParam === "host" || modeParam === "teacher") {
+    if (isTeacherRoute()) {
+      document.title = "Studio Guru · RuangKuis · SMK Bina Bangsa";
+      const sub = $("brandDomainSub");
+      if (sub) sub.textContent = "Studio Guru · SMK Bina Bangsa";
+      const brandLink = $("brandHomeLink");
+      if (brandLink) brandLink.setAttribute("href", window.location.pathname || "/guru");
+      if (guideTeacherItem) guideTeacherItem.hidden = false;
       openTeacherStudioView();
       return;
     }
 
+    if (guideTeacherItem) guideTeacherItem.hidden = true;
+    showView("viewStudentEntry");
+
+    const pinParam = extractPinFromInput(params.get("pin") || params.get("code") || params.get("room") || "");
     if (pinParam) {
       $("inputJoinPin").value = pinParam;
       handlePinJoinAttempt(pinParam);
@@ -3170,7 +3561,7 @@
     loadLocalPreferences();
     renderHeroShowcase();
     bindEvents();
-    showView("viewStudentEntry");
-    handleInitialUrlParams();
+    enhanceAllDropdowns(document);
+    handleInitialRoute();
   });
 })();

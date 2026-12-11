@@ -254,14 +254,7 @@ textarea:focus-visible {
   display: flex;
   align-items: center;
   gap: 8px;
-  flex-wrap: wrap;
-}
-
-.nav-mode-switch,
-.nav-util-group {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+  flex-wrap: nowrap;
 }
 
 /* ============================================================================
@@ -815,7 +808,22 @@ textarea {
 
 select {
   appearance: none;
-  padding-right: 36px;
+  -webkit-appearance: none;
+  padding-right: 40px;
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23595871' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+  background-repeat: no-repeat;
+  background-position: right 13px center;
+  background-size: 17px 17px;
+}
+
+[data-theme="dark"] select {
+  background-image: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='18' height='18' viewBox='0 0 24 24' fill='none' stroke='%23bbb7d6' stroke-width='2.2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E");
+}
+
+select option {
+  background: var(--surface);
+  color: var(--ink);
+  font-weight: 550;
 }
 
 textarea {
@@ -831,6 +839,252 @@ select:focus,
 textarea:focus {
   border-color: var(--purple);
   box-shadow: 0 0 0 4px #6736e81a;
+}
+
+/* ============================================================================
+ * UNIFIED RUANGKUIS UI DROPDOWNS (Matching kuis-sas-pav.html panels & pills)
+ * ============================================================================ */
+.rk-select {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  width: 100%;
+  min-width: 0;
+}
+
+.rk-select.is-inline {
+  width: auto;
+}
+
+.rk-select-native {
+  position: absolute !important;
+  width: 1px !important;
+  height: 1px !important;
+  padding: 0 !important;
+  margin: -1px !important;
+  overflow: hidden !important;
+  clip: rect(0, 0, 0, 0) !important;
+  white-space: nowrap !important;
+  border: 0 !important;
+  pointer-events: none !important;
+}
+
+.rk-select-trigger {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 49px;
+  padding: 0 13px 0 14px;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1.3px solid var(--line);
+  border-radius: 12px;
+  box-shadow: 0 1px 3px #1a155007;
+  font-family: var(--body);
+  font-size: 14.5px;
+  font-weight: 600;
+  text-align: left;
+  transition: border-color 0.16s, background-color 0.16s, box-shadow 0.16s, color 0.16s;
+}
+
+.rk-select.is-compact .rk-select-trigger {
+  min-height: 42px;
+  padding: 0 11px 0 13px;
+  font-size: 13.5px;
+  border-radius: 11px;
+}
+
+.rk-select.is-builder .rk-select-trigger {
+  min-height: 38px;
+  padding: 0 10px 0 12px;
+  font-size: 13px;
+  border-radius: 10px;
+}
+
+.rk-select-label {
+  flex: 1;
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.rk-select-chev {
+  flex: none;
+  width: 17px;
+  height: 17px;
+  color: var(--soft);
+  transition: transform 0.18s ease, color 0.16s ease;
+}
+
+.rk-select-trigger[aria-expanded="true"] {
+  border-color: var(--purple);
+  background: var(--light);
+  box-shadow: 0 0 0 4px #6736e81a;
+}
+
+.rk-select-trigger[aria-expanded="true"] .rk-select-chev {
+  transform: rotate(180deg);
+  color: var(--purple);
+}
+
+@media (hover: hover) {
+  .rk-select-trigger:hover:not(:disabled),
+  select:hover:not(:disabled) {
+    border-color: #c8b6fc;
+    background-color: var(--light);
+  }
+  [data-theme="dark"] .rk-select-trigger:hover:not(:disabled),
+  [data-theme="dark"] select:hover:not(:disabled) {
+    border-color: #6b4fe0;
+  }
+  .topic-row summary:hover {
+    color: var(--purple);
+  }
+}
+
+/* Styled Combobox Suggest Wrapper (Kelas, Mata Pelajaran, Nama Siswa) */
+.rk-suggest-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+  width: 100%;
+}
+
+.rk-suggest-wrap input {
+  padding-right: 40px !important;
+}
+
+.rk-suggest-toggle {
+  position: absolute;
+  right: 4px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 36px;
+  height: 36px;
+  border-radius: 9px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--soft);
+  transition: color 0.16s, background-color 0.16s, transform 0.18s;
+}
+
+.rk-suggest-toggle .ico {
+  position: static;
+  width: 17px;
+  height: 17px;
+  color: currentColor;
+  pointer-events: none;
+  transition: transform 0.18s ease;
+}
+
+.rk-suggest-toggle[aria-expanded="true"] {
+  color: var(--purple);
+  background: var(--light);
+}
+
+.rk-suggest-toggle[aria-expanded="true"] .ico {
+  transform: rotate(180deg);
+}
+
+@media (hover: hover) {
+  .rk-suggest-toggle:hover {
+    color: var(--purple);
+    background: var(--light);
+  }
+}
+
+/* Floating Portal Dropdown Menu (kuis-sas-pav.html panel + purple accent) */
+.rk-dropdown-menu {
+  position: fixed;
+  z-index: 130;
+  background: var(--surface);
+  color: var(--ink);
+  border: 1.3px solid #d5c7ff;
+  border-radius: 16px;
+  padding: 6px;
+  box-shadow: 0 18px 42px rgba(45, 29, 103, 0.16), 0 4px 12px rgba(45, 29, 103, 0.08);
+  max-height: min(276px, 44dvh);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  animation: rkDropIn 0.14s ease-out;
+}
+
+[data-theme="dark"] .rk-dropdown-menu {
+  border-color: #4f3e92;
+  box-shadow: 0 20px 48px rgba(0, 0, 0, 0.55);
+}
+
+@keyframes rkDropIn {
+  from { opacity: 0; transform: translateY(-4px) scale(0.985); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+
+.rk-dropdown-option {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  min-height: 40px;
+  padding: 8px 12px;
+  border-radius: 11px;
+  font-family: var(--body);
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--ink);
+  text-align: left;
+  line-height: 1.35;
+  transition: background-color 0.12s, color 0.12s;
+}
+
+.rk-dropdown-option:hover,
+.rk-dropdown-option.is-active {
+  background: var(--light);
+  color: var(--purple);
+}
+
+.rk-dropdown-option[aria-selected="true"] {
+  background: var(--light);
+  color: var(--purple);
+  font-weight: 750;
+}
+
+.rk-dropdown-check {
+  flex: none;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: var(--purple);
+  color: #ffffff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+[data-theme="dark"] .rk-dropdown-check {
+  color: #161129;
+}
+
+.rk-dropdown-check .ico {
+  width: 12px;
+  height: 12px;
+  stroke-width: 3;
+}
+
+.rk-dropdown-empty {
+  padding: 12px;
+  text-align: center;
+  font-size: 13px;
+  color: var(--soft);
+  font-weight: 550;
 }
 
 input::placeholder,
@@ -2284,42 +2538,18 @@ body:has(.modal-backdrop:not([hidden])) {
   :root { --pad: 16px; --gap: 14px; --radius: 19px; }
   .container { width: calc(100% - 24px); }
 
-  /* Two-row clean mobile topbar: Row 1 Brand + Utility Icons, Row 2 Mode Switcher */
+  /* Single clean mobile topbar matching kuis-sas-pav.html */
   .top-inner {
-    display: grid;
-    grid-template-columns: minmax(0, 1fr) auto;
+    display: flex;
     align-items: center;
-    gap: 10px 8px;
-    min-height: 0;
-    padding-block: 10px;
-  }
-  .tools { display: contents; }
-  .brand {
-    grid-column: 1;
-    grid-row: 1;
+    justify-content: space-between;
     gap: 8px;
-    min-width: 0;
+    min-height: 62px;
+    padding-block: 8px;
   }
-  .nav-util-group {
-    grid-column: 2;
-    grid-row: 1;
-    gap: 6px;
-  }
-  .nav-mode-switch {
-    grid-column: 1 / -1;
-    grid-row: 2;
-    display: grid;
-    grid-template-columns: 1fr 1fr;
-    gap: 8px;
-    width: 100%;
-  }
-  .nav-mode-switch .btn {
-    width: 100%;
-    min-height: 44px;
-    padding-inline: 10px;
-    font-size: 13.5px;
-  }
-  .logo { width: 34px; height: 34px; }
+  .brand { gap: 8px; min-width: 0; }
+  .tools { gap: 6px; }
+  .logo { width: 35px; height: 35px; }
   .wordmark { font-size: 21px; }
 
   main {
@@ -2356,8 +2586,23 @@ body:has(.modal-backdrop:not([hidden])) {
   .topic-row p { padding: 0 8px 14px 10px; font-size: 13.5px; }
   .bottom-row { flex-direction: column; align-items: flex-start; gap: 8px; margin-top: 16px; }
 
-  /* Forms & Character Customizer */
+  /* Forms, Dropdowns & Character Customizer */
   .fields, .fields-3, .customizer-pair-grid { grid-template-columns: 1fr; gap: 12px; }
+  .rk-select-trigger,
+  .rk-select.is-compact .rk-select-trigger,
+  .rk-select.is-builder .rk-select-trigger {
+    min-height: 44px;
+    font-size: 15px;
+  }
+  .rk-dropdown-option {
+    min-height: 44px;
+    font-size: 15px;
+    padding: 10px 12px;
+  }
+  .table-toolbar-filters .rk-select,
+  .live-room-select-row .rk-select {
+    width: 100%;
+  }
   .avatar-stage-preview {
     display: grid;
     grid-template-columns: 104px minmax(0, 1fr);
@@ -2554,7 +2799,7 @@ body:has(.modal-backdrop:not([hidden])) {
   .container { width: calc(100% - 18px); }
   .logo { width: 30px; height: 30px; }
   .wordmark { font-size: 19px; }
-  .nav-util-group { gap: 4px; }
+  .tools { gap: 4px; }
   .pin-big-input { font-size: 21px !important; letter-spacing: 0.1em; }
   .avatar-stage-preview { grid-template-columns: 88px minmax(0, 1fr); padding: 12px; gap: 10px; }
   .avatar-preview-pedestal { width: 88px; height: 112px; }
