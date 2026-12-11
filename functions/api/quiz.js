@@ -1,34 +1,28 @@
 /**
  * Cloudflare Pages Edge Function: /api/quiz
- * Real-time Wayground / Quizizz Arena Engine for SMK Bina Bangsa (quiz.smkbinabangsa.biz.id)
+ * Multi-Teacher, Multi-Subject Real-Time Quiz Engine (Wayground / Quizizz style)
+ * for RuangKuis SMK Bina Bangsa (quiz.smkbinabangsa.biz.id)
  *
  * Security & Integrity Guarantees:
  * 1. Answer keys & explanations are encrypted with AES-256-GCM before persisting to Cloud DB.
  * 2. Student endpoints NEVER expose correctIndex, correctIndices, acceptedAnswers, or explanations.
- * 3. Deterministic per-student question & option shuffling runs on the server.
- * 4. Finished students receive zero question text and zero answer review.
- * 5. ProctorGuard violations enforce 2 warnings -> 3rd violation server-side lock until teacher unlocks.
+ * 3. Deterministic per-student question & option shuffling runs on the server (every student gets unique order).
+ * 4. Multi-teacher accounts use salted SHA-256 password hashes & HMAC-SHA256 signed session tokens.
+ * 5. ProctorGuard anti-cheat records tab switches, app exits, minimizes, split-screen, and locks when threshold exceeded.
  */
 
 const DEFAULT_GAS_URL =
   "https://script.google.com/macros/s/AKfycbwFaoP2y-oVHt3Ta7pgcS2ncljzRNZ0MtKAIdECVdmDeFFYkUQ8M3Q2uURo5twhDz2XxA/exec";
 
 const DEFAULT_TEACHER_PIN = "201023";
-const FALLBACK_VAULT_SECRET = "BB_NEXUS_QUIZ_VAULT_2026_SMK_BINA_BANGSA_DKV_9941";
-
-const ALLOWED_CLASSES = [
-  "X DKV 1",
-  "X DKV 2",
-  "X DKV 3",
-  "XI DKV 1",
-  "XI DKV 2",
-  "XI DKV 3"
-];
+const FALLBACK_VAULT_SECRET = "BB_NEXUS_QUIZ_VAULT_2026_SMK_BINA_BANGSA_MULTI_9941";
 
 // Isolate-level fast memory store synchronized with Google Apps Script Cloud DB
 const MEM = {
   hydratedAt: 0,
   hydratingPromise: null,
+  teachers: null, // array of teacher accounts
+  teachersUpdatedAt: "",
   bank: null,
   bankUpdatedAt: "",
   roomIndex: {},
@@ -68,7 +62,7 @@ function getGasUrl(env) {
 }
 
 // ============================================================================
-// WEB CRYPTO HELPERS (AES-256-GCM & HMAC-SHA256)
+// WEB CRYPTO HELPERS (AES-256-GCM, HMAC-SHA256, SALTED PASSWORD HASH)
 // ============================================================================
 function bytesToBase64Url(bytes) {
   let bin = "";
@@ -101,6 +95,15 @@ async function deriveHmacKey(secret) {
     false,
     ["sign", "verify"]
   );
+}
+
+async function hashPassword(password, salt, secret) {
+  const enc = new TextEncoder();
+  const digest = await crypto.subtle.digest(
+    "SHA-256",
+    enc.encode(`PWD::${salt}::${password}::${secret}`)
+  );
+  return bytesToBase64Url(new Uint8Array(digest));
 }
 
 async function encryptVault(obj, secret) {
@@ -184,344 +187,215 @@ function seededPermutation(length, seedStr) {
   return arr;
 }
 
+function slugifySubject(label) {
+  const s = String(label || "umum")
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "_")
+    .replace(/^_+|_+$/g, "");
+  return s || "umum";
+}
+
+function normalizeUsername(raw) {
+  return String(raw || "")
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9._@-]/g, "")
+    .slice(0, 64);
+}
+
+function cleanClassLabel(cls) {
+  const raw = String(cls || "")
+    .trim()
+    .replace(/\s+/g, " ")
+    .slice(0, 32);
+  return raw ? raw.toUpperCase() : "UMUM";
+}
+
+function cleanAbsentNumber(raw) {
+  const s = String(raw ?? "").trim().replace(/[^\dA-Za-z-]/g, "").slice(0, 12);
+  if (!s) return "";
+  const num = parseInt(s, 10);
+  if (!Number.isNaN(num) && String(num) === s.replace(/^0+/, "") && num > 0 && num < 100) {
+    return String(num).padStart(2, "0");
+  }
+  return s;
+}
+
+function sanitizeAvatarSpec(raw) {
+  const s = String(raw || "").trim().slice(0, 120);
+  if (s.startsWith("v2|")) return s;
+  return "v2|male|side|t2|h1|none|smile|pants";
+}
+
 // ============================================================================
-// AUTHENTIC SMK BINA BANGSA DKV SEED QUESTION BANKS (SERVER-ONLY KEYS)
+// MULTI-SUBJECT STARTER TEMPLATE BANK (SERVER-ONLY KEYS, SHARED TEMPLATES)
 // ============================================================================
 function getSeedQuizzesPlain() {
   return [
     {
-      id: "quiz_pav_premiere_xi",
-      title: "Evaluasi Editing Audio & Video: Premiere Pro & Tata Suara",
+      id: "tpl_pav_premiere",
+      ownerId: "school_template",
+      ownerName: "Template Sekolah",
+      isPublicTemplate: true,
+      title: "Editing Audio & Video: Pra-Produksi & Premiere Pro",
       subjectKey: "editing_audio_video",
-      subjectLabel: "Editing Audio & Video (XI DKV)",
+      subjectLabel: "Editing Audio & Video",
       gradeLevel: "XI DKV",
-      description: "Ujian kompetensi manajemen proyek anti Media Offline, pemotongan Rough Cut (I, O, Q, W), mixing 3 jalur audio, dan grafis siaran.",
+      kkm: 75,
+      description: "Contoh kuis pilihan ganda 5 opsi (A-E) untuk manajemen proyek, shortcut Rough Cut, dan tata suara.",
       createdAt: "2026-12-08T01:00:00.000Z",
       updatedAt: "2026-12-08T01:00:00.000Z",
       questions: [
         {
           id: "q_pav_1",
           type: "mcq",
-          prompt: "Raka mengimpor video langsung dari flashdisk ke Adobe Premiere Pro. Keesokan harinya saat membuka file .prproj tanpa flashdisk, layar monitor berubah merah bertuliskan MEDIA OFFLINE. Mengapa hal ini terjadi?",
+          prompt: "Mengapa layar monitor Premiere Pro berubah merah bertuliskan MEDIA OFFLINE ketika file .prproj dibuka tanpa flashdisk tempat video aslinya disimpan?",
           options: [
             "Premiere Pro hanya menyimpan alamat tautan lokasi file asli, bukan menggandakan isi video ke dalam file .prproj",
             "Resolusi video dari flashdisk terlalu besar untuk kartu grafis komputer laboratorium",
-            "Efek Lumetri Color otomatis mengunci file video yang berasal dari penyimpanan eksternal",
-            "Format sequence Timeline berubah sendiri menjadi 60 frame per second"
+            "Efek Lumetri Color otomatis mengunci file video dari penyimpanan eksternal",
+            "Format sequence Timeline berubah sendiri menjadi 60 frame per second",
+            "Driver audio tidak mendukung format video MP4 dari penyimpanan portabel"
           ],
           correctIndex: 0,
           timeLimitSec: 30,
           points: 1000,
-          explanation: "File .prproj hanya mencatat path/tautan file mentah. Semua aset wajib disalin ke 5 subfolder lokal di Drive D sebelum diimpor."
+          explanation: "File .prproj hanya mencatat alamat path file mentah. Semua aset wajib disalin ke folder proyek lokal sebelum diimpor."
         },
         {
           id: "q_pav_2",
           type: "mcq",
-          prompt: "Dalam standar 5 subfolder produksi di Drive Data D (01. Footage, 02. Audio, 03. Graphics, 04. Project, 05. Export), subfolder untuk menyimpan file kerja Adobe Premiere Pro (.prproj) adalah...",
+          prompt: "Pada Source Monitor Premiere Pro, pasangan shortcut untuk menandai titik masuk dan titik keluar klip sebelum diturunkan ke Timeline adalah...",
+          options: [
+            "I (Mark In) dan O (Mark Out)",
+            "Q (Ripple Trim Previous) dan W (Ripple Trim Next)",
+            "C (Razor Tool) dan V (Selection Tool)",
+            "Ctrl + K dan Shift + Delete",
+            "J (Reverse) dan L (Forward)"
+          ],
+          correctIndex: 0,
+          timeLimitSec: 25,
+          points: 1000,
+          explanation: "Tombol I menandai titik masuk (Mark In) dan tombol O menandai titik keluar (Mark Out)."
+        },
+        {
+          id: "q_pav_3",
+          type: "mcq",
+          prompt: "Teknik mengecilkan volume musik latar secara halus menggunakan keyframe tepat saat narator berbicara agar vokal terdengar jelas disebut...",
+          options: [
+            "Audio Ducking",
+            "Audio Clipping",
+            "Ultra Keying",
+            "Time Remapping",
+            "Color Grading"
+          ],
+          correctIndex: 0,
+          timeLimitSec: 25,
+          points: 1000,
+          explanation: "Audio Ducking menurunkan musik latar saat dialog masuk sehingga narasi tidak tenggelam."
+        },
+        {
+          id: "q_pav_4",
+          type: "mcq",
+          prompt: "Plakat identitas berisi nama dan jabatan narasumber yang muncul di sepertiga bawah layar berita televisi disebut...",
+          options: [
+            "Lower Third",
+            "Running Text",
+            "Packshot Akhir",
+            "Adjustment Layer",
+            "Color Matte"
+          ],
+          correctIndex: 0,
+          timeLimitSec: 25,
+          points: 1000,
+          explanation: "Lower Third berada pada area Title Safe sepertiga bawah layar."
+        },
+        {
+          id: "q_pav_5",
+          type: "mcq",
+          prompt: "Dalam standar 5 subfolder produksi di Drive Data (01. Footage, 02. Audio, 03. Graphics, 04. Project, 05. Export), subfolder khusus untuk file .prproj adalah...",
           options: [
             "04. Project",
             "01. Footage",
+            "02. Audio",
             "03. Graphics",
             "05. Export"
           ],
           correctIndex: 0,
           timeLimitSec: 25,
           points: 1000,
-          explanation: "Subfolder 04. Project khusus menyimpan file proyek (.prproj / .aep), sedangkan hasil render MP4 disimpan di 05. Export."
-        },
-        {
-          id: "q_pav_3",
-          type: "mcq",
-          prompt: "Kamu membuka rekaman wawancara 4 menit di Source Monitor dan hanya ingin mengambil kalimat dari detik 30 sampai detik 45 sebelum diturunkan ke Timeline. Pasangan shortcut penanda awal dan akhir klip tersebut adalah...",
-          options: [
-            "I (Mark In) dan O (Mark Out)",
-            "Q (Ripple Trim Previous) dan W (Ripple Trim Next)",
-            "C (Razor Tool) dan V (Selection Tool)",
-            "Ctrl + K dan Shift + Delete"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Di Source Monitor, tombol I menandai titik masuk (Mark In) dan tombol O menandai titik keluar (Mark Out)."
-        },
-        {
-          id: "q_pav_4",
-          type: "mcq",
-          prompt: "Di awal klip presenter pada Timeline terdapat 5 detik jeda diam sebelum ia berbicara. Editor meletakkan Playhead tepat sebelum kata pertama lalu menekan tombol Q. Apa dampak yang langsung terjadi?",
-          options: [
-            "Bagian kiri dari awal klip hingga Playhead terpotong habis dan klip langsung merapat otomatis tanpa celah",
-            "Bagian kanan setelah Playhead terhapus dan menyisakan ruang hitam kosong",
-            "Volume klip presenter otomatis naik ke batas aman -6 dB",
-            "Klip terbelah menjadi dua bagian tanpa menghapus durasi apa pun"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 30,
-          points: 1000,
-          explanation: "Ripple Trim Previous Edit to Playhead (Q) membuang sisa klip di kiri Playhead dan langsung menutup celah."
-        },
-        {
-          id: "q_pav_5",
-          type: "mcq",
-          prompt: "Setelah membelah bagian reporter yang batuk di tengah kalimat menggunakan Razor Tool (C), tombol apa yang ditekan agar potongan tersebut terhapus sekaligus merapatkan klip kanan ke kiri tanpa Black Frame?",
-          options: [
-            "Shift + Delete (Ripple Delete)",
-            "Backspace biasa",
-            "Ctrl + D",
-            "Alt + Page Down"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Shift + Delete melakukan Ripple Delete sehingga celah kosong langsung tertutup rapat."
-        },
-        {
-          id: "q_pav_6",
-          type: "mcq",
-          prompt: "Agar suara bicara presenter berita di Track A1 terdengar jelas, bertenaga, dan tidak pecah (clipping), berapakah target puncak volume ideal pada Audio Meter Premiere Pro?",
-          options: [
-            "-6 dB sampai -3 dB",
-            "+6 dB sampai +12 dB",
-            "-28 dB sampai -24 dB",
-            "Tepat menyentuh lampu merah 0 dB terus-menerus"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Vokal utama (A1) dijaga di kisaran -6 dB hingga -3 dB, SFX (A2) sekitar -12 dB, dan musik latar (A3) saat ada vokal diturunkan ke -22 dB s.d. -26 dB."
-        },
-        {
-          id: "q_pav_7",
-          type: "mcq",
-          prompt: "Teknik mengecilkan volume musik latar di Track A3 secara halus menggunakan 4 titik keyframe berbentuk trapesium terbalik tepat saat narator berbicara disebut...",
-          options: [
-            "Audio Ducking",
-            "Audio Clipping",
-            "Ultra Keying",
-            "Time Remapping"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Audio Ducking menurunkan musik pengiring sementara selama dialog berlangsung agar vokal utama tetap jernih."
-        },
-        {
-          id: "q_pav_8",
-          type: "mcq",
-          prompt: "Pada paket grafis berita televisi, plakat identitas berisi nama dan jabatan narasumber yang muncul di sepertiga bawah layar selama 4 sampai 6 detik disebut...",
-          options: [
-            "Lower Third",
-            "Running Text (Ticker)",
-            "Packshot Akhir",
-            "Adjustment Layer"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Lower Third menampilkan nama dan jabatan narasumber di area Title Safe sepertiga bawah layar."
-        },
-        {
-          id: "q_pav_9",
-          type: "mcq",
-          prompt: "Pada komposisi studio Green Screen di Premiere Pro, susunan track video dan efek penghapus latar hijau yang benar adalah...",
-          options: [
-            "Background di Track V1, video subjek Green Screen di Track V2 dengan efek Ultra Key",
-            "Subjek Green Screen di Track V1, Background di Track V2 dengan efek DeNoise",
-            "Kedua video ditumpuk di Track A1 dengan efek Lumetri Color",
-            "Background di Track V3 menutupi subjek di Track V1 dengan efek Warp Stabilizer"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 30,
-          points: 1000,
-          explanation: "Subjek berkain hijau ditempatkan di layer atas (V2) lalu dilubangi memakai Ultra Key sehingga latar di V1 terlihat."
-        },
-        {
-          id: "q_pav_10",
-          type: "multi",
-          prompt: "Pilih DUA pengaturan standar yang wajib dipilih saat mengekspor master video akhir (Ctrl + M) agar menghasilkan file .MP4 Full HD yang ringan dan kompatibel di semua perangkat:",
-          options: [
-            "Format: H.264",
-            "Preset: Match Source - Adaptive High Bitrate (atau 1080p Full HD)",
-            "Format: Uncompressed AVI 10-bit",
-            "centang Export Audio dimatikan agar file bisu"
-          ],
-          correctIndices: [0, 1],
-          timeLimitSec: 35,
-          points: 1200,
-          explanation: "Format H.264 dengan preset Match Source - Adaptive High Bitrate menghasilkan file .mp4 tajam dengan ukuran efisien."
+          explanation: "Subfolder 04. Project menyimpan file proyek, sedangkan hasil render disimpan di 05. Export."
         }
       ]
     },
     {
-      id: "quiz_ae_motion_xi",
-      title: "Kuis Cepat After Effects & Motion Graphic (Perangkat Lunak XI DKV)",
-      subjectKey: "perangkat_lunak",
-      subjectLabel: "Perangkat Lunak Desain (XI DKV)",
-      gradeLevel: "XI DKV",
-      description: "Uji pemahaman transformasi layer (P, S, R, T), Easy Ease F9, Graph Editor, Track Matte, dan Pre-Compose di Adobe After Effects.",
-      createdAt: "2026-12-08T01:10:00.000Z",
-      updatedAt: "2026-12-08T01:10:00.000Z",
+      id: "tpl_umum_literasi",
+      ownerId: "school_template",
+      ownerName: "Template Sekolah",
+      isPublicTemplate: true,
+      title: "Template Kuis Umum: Informatika & Literasi Digital",
+      subjectKey: "informatika",
+      subjectLabel: "Informatika",
+      gradeLevel: "X Semua Jurusan",
+      kkm: 75,
+      description: "Contoh template kuis lintas jurusan (bisa disalin, diubah mapelnya, atau ditambah soal dari Word .docx).",
+      createdAt: "2026-12-08T01:15:00.000Z",
+      updatedAt: "2026-12-08T01:15:00.000Z",
       questions: [
         {
-          id: "q_ae_1",
+          id: "q_inf_1",
           type: "mcq",
-          prompt: "Di Timeline Adobe After Effects, urutan tombol shortcut tunggal untuk membuka properti Position, Scale, Rotation, dan Opacity secara cepat adalah...",
+          prompt: "Protokol standar yang mengenkripsi komunikasi antara peramban web dan server agar data formulir lebih aman dikirim melalui internet adalah...",
           options: [
-            "P, S, R, dan T",
-            "P, S, R, dan O",
-            "M, E, U, dan L",
-            "V, H, Z, dan W"
+            "HTTPS (Hypertext Transfer Protocol Secure)",
+            "FTP (File Transfer Protocol)",
+            "TELNET",
+            "HTTP tanpa TLS"
           ],
           correctIndex: 0,
           timeLimitSec: 25,
           points: 1000,
-          explanation: "P = Position, S = Scale, R = Rotation, dan T = Opacity (Transparency)."
+          explanation: "HTTPS menambahkan lapisan enkripsi TLS/SSL di atas HTTP."
         },
         {
-          id: "q_ae_2",
+          id: "q_inf_2",
           type: "mcq",
-          prompt: "Gerakan animasi antara dua keyframe linear sering terlihat kaku seperti robot. Tombol shortcut untuk mengubah keyframe terpilih menjadi kurva halus Easy Ease adalah...",
+          prompt: "Saat membuat kata sandi untuk akun sekolah atau email pribadi, praktik keamanan yang paling kuat adalah...",
           options: [
-            "F9",
-            "F5",
-            "Ctrl + Alt + H",
-            "Shift + F3"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 20,
-          points: 1000,
-          explanation: "Menekan F9 mengubah keyframe berlian linear menjadi jam pasir Easy Ease dengan akselerasi dan deselerasi alami."
-        },
-        {
-          id: "q_ae_3",
-          type: "mcq",
-          prompt: "Sebelum menganimasikan rotasi jarum jam atau skala logo agar membesar tepat dari titik tengah objeknya, alat yang digunakan untuk memindahkan titik pusat putar (Anchor Point) adalah...",
-          options: [
-            "Pan Behind / Anchor Point Tool (Y)",
-            "Puppet Position Pin Tool (Ctrl + P)",
-            "Roto Brush Tool (Alt + W)",
-            "Razor Tool (C)"
+            "Menggunakan kombinasi huruf besar, huruf kecil, angka, dan simbol yang unik untuk setiap layanan",
+            "Menggunakan tanggal lahir sendiri agar mudah diingat",
+            "Menggunakan kata sandi yang sama di seluruh aplikasi",
+            "Menulis kata sandi pada bio profil media sosial"
           ],
           correctIndex: 0,
           timeLimitSec: 25,
           points: 1000,
-          explanation: "Pan Behind Tool (Y) menggeser Anchor Point tanpa memindahkan posisi visual layer di kanvas."
+          explanation: "Kata sandi unik yang panjang dan kompleks mencegah peretasan berantai antar akun."
         },
         {
-          id: "q_ae_4",
+          id: "q_inf_3",
+          type: "mcq",
+          prompt: "Pada aplikasi pengolah angka (spreadsheet), fungsi yang digunakan untuk menghitung rata-rata nilai dari sel B2 sampai B30 adalah...",
+          options: [
+            "=AVERAGE(B2:B30)",
+            "=SUM(B2:B30)",
+            "=COUNT(B2:B30)",
+            "=MAX(B2:B30)"
+          ],
+          correctIndex: 0,
+          timeLimitSec: 25,
+          points: 1000,
+          explanation: "AVERAGE menghitung nilai rata-rata aritmetika pada rentang sel yang dipilih."
+        },
+        {
+          id: "q_inf_4",
           type: "tf",
-          prompt: "Benar atau Salah: Menekan tombol U satu kali pada layer terpilih di After Effects akan menampilkan seluruh properti yang sedang memiliki Keyframe aktif.",
+          prompt: "Benar atau Salah: Verifikasi dua langkah (2FA) membantu melindungi akun meskipun kata sandi utama diketahui orang lain.",
           options: ["Benar", "Salah"],
           correctIndex: 0,
           timeLimitSec: 20,
-          points: 800,
-          explanation: "Shortcut U (Uberkey) langsung membuka semua parameter yang sudah diberi keyframe pada layer tersebut."
-        },
-        {
-          id: "q_ae_5",
-          type: "mcq",
-          prompt: "Untuk membuat teks judul muncul seolah-olah keluar dari balik kotak pembatas tak terlihat (masking dinamis antar dua layer), fitur After Effects yang dipakai adalah...",
-          options: [
-            "Alpha Track Matte",
-            "Motion Tile",
-            "CC Particle World",
-            "Audio Spectrum"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 30,
           points: 1000,
-          explanation: "Alpha Track Matte menggunakan area opak layer penampung sebagai jendela tampil bagi layer teks."
-        },
-        {
-          id: "q_ae_6",
-          type: "short",
-          prompt: "Ketik SATU huruf tombol shortcut di keyboard After Effects untuk memunculkan properti Opacity (Transparansi) pada layer:",
-          options: [],
-          acceptedAnswers: ["T", "t"],
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Huruf T (Transparency) membuka properti Opacity di After Effects."
-        }
-      ]
-    },
-    {
-      id: "quiz_dkvx_kamera",
-      title: "Dasar Bahasa Kamera, Komposisi & Pra-Produksi DKV",
-      subjectKey: "dkv_x",
-      subjectLabel: "Dasar-Dasar DKV (Kelas X & XI)",
-      gradeLevel: "X & XI DKV",
-      description: "Kuis ukuran bidikan kamera (Shot Size), sudut pengambilan gambar, Rule of Thirds, dan alur Storyboard.",
-      createdAt: "2026-12-08T01:20:00.000Z",
-      updatedAt: "2026-12-08T01:20:00.000Z",
-      questions: [
-        {
-          id: "q_cam_1",
-          type: "mcq",
-          prompt: "Pada iklan minuman dingin, kameramen ingin menonjolkan bulir embun air di permukaan botol dari jarak sangat dekat hingga memenuhi seluruh bidang layar. Ukuran shot yang paling tepat adalah...",
-          options: [
-            "Extreme Close-Up (ECU)",
-            "Wide Shot (WS)",
-            "Medium Shot (MS)",
-            "Full Shot (FS)"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Extreme Close-Up (ECU) memfokuskan detail mikro seperti mata, embun kemasan, atau ujung pena."
-        },
-        {
-          id: "q_cam_2",
-          type: "mcq",
-          prompt: "Sudut kamera yang ditempatkan lebih rendah dari mata subjek dan mendongak ke atas untuk memberikan kesan tokoh tampak gagah, dominan, atau berwibawa disebut...",
-          options: [
-            "Low Angle",
-            "High Angle",
-            "Bird Eye View",
-            "Over the Shoulder"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Low Angle memotret dari bawah ke atas sehingga subjek terlihat kuat atau megah."
-        },
-        {
-          id: "q_cam_3",
-          type: "mcq",
-          prompt: "Panduan komposisi fotografi dan videografi yang membagi bidang layar menjadi 9 kotak sama besar dengan 2 garis horizontal dan 2 garis vertikal, lalu menempatkan subjek di titik persimpangannya disebut...",
-          options: [
-            "Rule of Thirds",
-            "White Balance",
-            "Depth of Field",
-            "Shutter Speed"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Rule of Thirds meletakkan Point of Interest pada salah satu dari 4 titik potong garis sepertiga layar."
-        },
-        {
-          id: "q_cam_4",
-          type: "mcq",
-          prompt: "Urutan tahapan pra-produksi video iklan yang benar sebelum tim turun merekam gambar di lapangan adalah...",
-          options: [
-            "Ide & Tema -> Konsep -> Naskah 2 Kolom (Audio-Visual) -> Storyboard",
-            "Color Grading -> Rough Cut -> Syuting -> Storyboard",
-            "Syuting -> Buat Folder -> Tulis Naskah -> Export MP4",
-            "Audio Ducking -> Ide -> Ultra Key -> Storyboard"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 30,
-          points: 1000,
-          explanation: "Pra-produksi dimulai dari penentuan Ide & Tema, Konsep eksekusi, Naskah 2 Kolom, lalu visualisasi Storyboard."
-        },
-        {
-          id: "q_cam_5",
-          type: "tf",
-          prompt: "Benar atau Salah: Wide Shot (WS) digunakan pada awal adegan (Establishing Shot) untuk memperkenalkan keseluruhan lokasi dan posisi subjek terhadap lingkungannya.",
-          options: ["Benar", "Salah"],
-          correctIndex: 0,
-          timeLimitSec: 20,
-          points: 800,
-          explanation: "Wide Shot memperlihatkan ruang lokasi secara utuh sebagai pengenalan konteks adegan."
+          explanation: "2FA membutuhkan faktor kedua (kode OTP atau kunci keamanan) selain kata sandi."
         }
       ]
     }
@@ -534,17 +408,29 @@ async function sealQuizRecord(plainQuiz, secret) {
   const publicQuestions = (plainQuiz.questions || []).map((q, idx) => {
     const qid = String(q.id || `q_${idx + 1}`);
     const qType = ["mcq", "multi", "tf", "short"].includes(q.type) ? q.type : "mcq";
-    const opts = qType === "short"
-      ? []
-      : (Array.isArray(q.options) && q.options.length >= 2
-          ? q.options.map(o => String(o || "").trim())
-          : (qType === "tf" ? ["Benar", "Salah"] : ["Opsi A", "Opsi B", "Opsi C", "Opsi D"]));
+    let opts = [];
+    if (qType === "tf") {
+      opts = ["Benar", "Salah"];
+    } else if (qType !== "short") {
+      opts = (Array.isArray(q.options) ? q.options : [])
+        .map(o => String(o || "").trim())
+        .filter(Boolean)
+        .slice(0, 5);
+      if (opts.length < 2) {
+        opts = ["Opsi A", "Opsi B", "Opsi C", "Opsi D"];
+      }
+    }
+
+    const safeCorrectIdx = Math.max(0, Math.min(Math.max(0, opts.length - 1), Number(q.correctIndex) || 0));
+    const safeCorrectIndices = Array.isArray(q.correctIndices) && q.correctIndices.length
+      ? q.correctIndices.map(Number).filter(n => n >= 0 && n < opts.length)
+      : [safeCorrectIdx];
 
     vaultMap[qid] = {
       type: qType,
-      correctIndex: typeof q.correctIndex === "number" ? q.correctIndex : 0,
-      correctIndices: Array.isArray(q.correctIndices) ? q.correctIndices.map(Number) : [typeof q.correctIndex === "number" ? q.correctIndex : 0],
-      acceptedAnswers: Array.isArray(q.acceptedAnswers) ? q.acceptedAnswers.map(a => String(a || "").trim()) : [],
+      correctIndex: safeCorrectIdx,
+      correctIndices: safeCorrectIndices.length ? safeCorrectIndices : [0],
+      acceptedAnswers: Array.isArray(q.acceptedAnswers) ? q.acceptedAnswers.map(a => String(a || "").trim()).filter(Boolean) : [],
       explanation: String(q.explanation || "").trim()
     };
 
@@ -560,14 +446,21 @@ async function sealQuizRecord(plainQuiz, secret) {
     };
   });
 
+  const subjectLabel = String(plainQuiz.subjectLabel || plainQuiz.subject || "Mata Pelajaran Umum").trim().slice(0, 80);
+  const subjectKey = String(plainQuiz.subjectKey || slugifySubject(subjectLabel));
   const answerVaultCipher = await encryptVault(vaultMap, secret);
+
   return {
-    id: String(plainQuiz.id || "quiz_" + Date.now()),
-    title: String(plainQuiz.title || "Kuis Tanpa Judul").trim(),
-    subjectKey: String(plainQuiz.subjectKey || "editing_audio_video"),
-    subjectLabel: String(plainQuiz.subjectLabel || "Editing Audio & Video"),
-    gradeLevel: String(plainQuiz.gradeLevel || "XI DKV"),
-    description: String(plainQuiz.description || "").trim(),
+    id: String(plainQuiz.id || "quiz_" + Date.now().toString(36)),
+    ownerId: String(plainQuiz.ownerId || "admin_school"),
+    ownerName: String(plainQuiz.ownerName || "Guru SMK Bina Bangsa"),
+    isPublicTemplate: Boolean(plainQuiz.isPublicTemplate),
+    title: String(plainQuiz.title || "Kuis Tanpa Judul").trim().slice(0, 140),
+    subjectKey,
+    subjectLabel,
+    gradeLevel: String(plainQuiz.gradeLevel || "Semua Kelas").trim().slice(0, 48),
+    kkm: Math.max(0, Math.min(100, Number(plainQuiz.kkm ?? 75) || 75)),
+    description: String(plainQuiz.description || "").trim().slice(0, 300),
     createdAt: plainQuiz.createdAt || new Date().toISOString(),
     updatedAt: plainQuiz.updatedAt || new Date().toISOString(),
     questionCount: publicQuestions.length,
@@ -590,10 +483,14 @@ async function unsealQuizForTeacher(sealedQuiz, secret) {
   });
   return {
     id: sealedQuiz.id,
+    ownerId: sealedQuiz.ownerId || "admin_school",
+    ownerName: sealedQuiz.ownerName || "Guru SMK Bina Bangsa",
+    isPublicTemplate: Boolean(sealedQuiz.isPublicTemplate),
     title: sealedQuiz.title,
     subjectKey: sealedQuiz.subjectKey,
     subjectLabel: sealedQuiz.subjectLabel,
-    gradeLevel: sealedQuiz.gradeLevel,
+    gradeLevel: sealedQuiz.gradeLevel || "Semua Kelas",
+    kkm: Number(sealedQuiz.kkm ?? 75),
     description: sealedQuiz.description,
     createdAt: sealedQuiz.createdAt,
     updatedAt: sealedQuiz.updatedAt,
@@ -664,6 +561,15 @@ async function hydrateFromCloud(env, secret, force = false) {
           const json = await res.json();
           const overrides = (json && json.portalDb && json.portalDb.gradeOverrides) || {};
 
+          // 0. Teachers registry
+          const cloudTeachers = overrides["__QUIZ_TEACHERS_V1__"];
+          if (cloudTeachers && Array.isArray(cloudTeachers.teachers)) {
+            if (!MEM.teachersUpdatedAt || String(cloudTeachers.updatedAt || "") >= MEM.teachersUpdatedAt) {
+              MEM.teachers = cloudTeachers.teachers;
+              MEM.teachersUpdatedAt = String(cloudTeachers.updatedAt || "");
+            }
+          }
+
           // 1. Bank
           const cloudBank = overrides["__QUIZ_BANK_V1__"];
           if (cloudBank && Array.isArray(cloudBank.quizzes)) {
@@ -712,6 +618,11 @@ async function hydrateFromCloud(env, secret, force = false) {
       }
     }
 
+    if (!Array.isArray(MEM.teachers)) {
+      MEM.teachers = [];
+      MEM.teachersUpdatedAt = new Date().toISOString();
+    }
+
     if (!Array.isArray(MEM.bank) || MEM.bank.length === 0) {
       const seeds = getSeedQuizzesPlain();
       const sealedSeeds = [];
@@ -735,12 +646,6 @@ async function hydrateFromCloud(env, secret, force = false) {
 // ============================================================================
 // PLAYER & ROOM RECONCILIATION
 // ============================================================================
-function canonicalClass(cls) {
-  const raw = String(cls || "").trim().toUpperCase().replace(/\s+/g, " ");
-  if (ALLOWED_CLASSES.includes(raw)) return raw;
-  return "XI DKV 1";
-}
-
 function getPlayersForRoom(pin) {
   const prefix = `${pin}__`;
   const list = [];
@@ -794,7 +699,7 @@ function applyRoomCommandToPlayer(room, player) {
 function buildStudentQuestionsView(room, playerId) {
   const pubList = Array.isArray(room.questionsPublic) ? room.questionsPublic : [];
   const n = pubList.length;
-  const qPerm = room.settings && room.settings.shuffleQuestions
+  const qPerm = room.settings && room.settings.shuffleQuestions !== false
     ? seededPermutation(n, `QORDER::${room.pin}::${playerId}`)
     : pubList.map((_, idx) => idx);
 
@@ -802,7 +707,7 @@ function buildStudentQuestionsView(room, playerId) {
     const q = pubList[canonQIdx];
     const shouldShuffleOpts =
       room.settings &&
-      room.settings.shuffleOptions &&
+      room.settings.shuffleOptions !== false &&
       (q.type === "mcq" || q.type === "multi") &&
       Array.isArray(q.options) &&
       q.options.length > 1;
@@ -828,7 +733,7 @@ function buildStudentQuestionsView(room, playerId) {
 function mapStudentChoiceToCanonical(room, playerId, question, pickedDisplay) {
   const shouldShuffleOpts =
     room.settings &&
-    room.settings.shuffleOptions &&
+    room.settings.shuffleOptions !== false &&
     (question.type === "mcq" || question.type === "multi") &&
     Array.isArray(question.options) &&
     question.options.length > 1;
@@ -872,6 +777,14 @@ function recomputePlayerTotals(room, player) {
   player.academicScore = Math.round((correctCount / totalQ) * 100);
 }
 
+function computeDurationSec(startedAt, finishedAt) {
+  if (!startedAt || !finishedAt) return null;
+  const s = Date.parse(startedAt);
+  const e = Date.parse(finishedAt);
+  if (Number.isNaN(s) || Number.isNaN(e) || e < s) return null;
+  return Math.round((e - s) / 1000);
+}
+
 function sanitizePlayerForStudent(room, player) {
   const maxBaseWarnings = Number((room.settings && room.settings.maxWarnings) ?? 2);
   const maxAllowedWarnings = maxBaseWarnings + Number(player.extraAllowance || 0);
@@ -884,27 +797,30 @@ function sanitizePlayerForStudent(room, player) {
     isFinished
   );
 
-  // Answered question IDs ONLY (never send whether each was right or wrong in strict mode!)
   const answeredIds = Object.keys(player.answers || {});
 
   return {
     playerId: player.playerId,
-    email: player.email,
+    email: player.email || "",
     name: player.name,
     classCode: player.classCode,
+    absentNumber: player.absentNumber || "",
     characterId: player.characterId,
+    lobbyState: player.lobbyState || null,
     status: room.status === "ended" && player.status === "playing" ? "finished" : player.status,
     lockReason: player.lockReason || "",
     warningCount: Number(player.warningCount || 0),
     maxWarnings: maxAllowedWarnings,
     answeredIds,
     answeredCount: answeredIds.length,
+    correctCount: canShowScore ? Number(player.correctCount || 0) : null,
     totalQuestions: totalQ,
     streak: strict ? 0 : Number(player.streak || 0),
     totalPoints: (!strict || canShowScore) ? Number(player.totalPoints || 0) : null,
     academicScore: canShowScore ? Number(player.academicScore || 0) : null,
+    durationSec: isFinished ? computeDurationSec(player.startedAt, player.finishedAt) : null,
     finishedAt: player.finishedAt || null,
-    receiptCode: `BB-${room.pin}-${player.playerId.slice(-5).toUpperCase()}`
+    receiptCode: `RK-${room.pin}-${player.playerId.slice(-5).toUpperCase()}`
   };
 }
 
@@ -915,14 +831,16 @@ function buildPublicLobbyPeers(room) {
     playerId: p.playerId,
     name: p.name,
     classCode: p.classCode,
+    absentNumber: p.absentNumber || "",
     characterId: p.characterId,
+    lobbyState: p.lobbyState || null,
     status: p.status,
     answeredCount: Number(p.answeredCount || 0)
   }));
 }
 
 // ============================================================================
-// GOOGLE ID_TOKEN VERIFICATION (Optional Google Identity Services OAuth Upgrade)
+// GOOGLE ID_TOKEN VERIFICATION (Optional backward-compatible helper)
 // ============================================================================
 async function verifyGoogleIdToken(idToken) {
   if (!idToken || typeof idToken !== "string") return null;
@@ -954,11 +872,27 @@ async function requireTeacher(request, body, env, secret) {
   const tok = headerTok || (body && body.teacherToken) || "";
   if (tok) {
     const verified = await verifyToken(tok, secret);
-    if (verified && verified.role === "teacher") return verified;
+    if (verified && verified.role === "teacher") {
+      return {
+        role: "teacher",
+        teacherId: verified.teacherId || "admin_school",
+        username: verified.username || "admin",
+        name: verified.name || "Guru SMK Bina Bangsa",
+        subject: verified.subject || "Semua Mata Pelajaran",
+        isAdmin: Boolean(verified.isAdmin)
+      };
+    }
   }
   const pin = body && body.teacherPin ? String(body.teacherPin).trim() : "";
   if (pin && pin === getTeacherPin(env)) {
-    return { role: "teacher", name: "Guru SMK Bina Bangsa" };
+    return {
+      role: "teacher",
+      teacherId: "admin_school",
+      username: "admin",
+      name: "Admin Sekolah",
+      subject: "Semua Mata Pelajaran",
+      isAdmin: true
+    };
   }
   return null;
 }
@@ -979,8 +913,8 @@ export async function onRequestGet(context) {
   if (action === "ping") {
     return jsonResp({
       status: "ok",
-      service: "Wayground Quiz Arena SMK Bina Bangsa",
-      version: "1.0.0",
+      service: "RuangKuis SMK Bina Bangsa (Multi-Teacher Live Engine)",
+      version: "2.0.0",
       serverTime: new Date().toISOString()
     });
   }
@@ -991,7 +925,7 @@ export async function onRequestGet(context) {
     const pin = String(url.searchParams.get("pin") || "").replace(/\D/g, "");
     const room = MEM.rooms[pin];
     if (!room) {
-      return jsonResp({ status: "error", message: "Kode ruang kuis tidak ditemukan." }, 404);
+      return jsonResp({ status: "error", message: "Kode ruang kuis tidak ditemukan. Periksa 6 digit kode dari Guru." }, 404);
     }
     return jsonResp({
       status: "ok",
@@ -999,6 +933,8 @@ export async function onRequestGet(context) {
         pin: room.pin,
         quizTitle: room.quizTitle,
         subjectLabel: room.subjectLabel,
+        gradeLevel: room.gradeLevel || "",
+        kkm: Number(room.kkm ?? 75),
         hostName: room.hostName,
         status: room.status,
         questionCount: (room.questionsPublic || []).length,
@@ -1026,95 +962,69 @@ export async function onRequestPost(context) {
   await hydrateFromCloud(env, secret, action.startsWith("teacher_"));
 
   // --------------------------------------------------------------------------
-  // 1. STUDENT GMAIL SIGN-IN & SESSION TOKEN
+  // 1A. STUDENT QUICK JOIN (NO GMAIL REQUIRED: CODE + NAME + CLASS + ABSEN + AVATAR)
   // --------------------------------------------------------------------------
-  if (action === "student_gmail_login") {
-    let email = "";
-    let suggestedName = "";
-    let verifiedOAuth = false;
-
-    if (body.googleIdToken) {
-      const gInfo = await verifyGoogleIdToken(body.googleIdToken);
-      if (!gInfo) {
-        return jsonResp({ status: "error", message: "Token login Google tidak valid atau kedaluwarsa." }, 401);
-      }
-      email = gInfo.email;
-      suggestedName = gInfo.name;
-      verifiedOAuth = true;
-    } else {
-      email = String(body.email || "").toLowerCase().trim();
-      const emailRegex = /^[a-z0-9._%+-]+@(gmail\.com|googlemail\.com|belajar\.id|smkbinabangsa\.biz\.id|[a-z0-9.-]+\.sch\.id)$/i;
-      if (!emailRegex.test(email)) {
-        return jsonResp({
-          status: "error",
-          message: "Gunakan alamat akun Gmail resmi (contoh: namasiswa@gmail.com atau akun @belajar.id)."
-        }, 400);
-      }
-      const localPart = email.split("@")[0].replace(/[._-]+/g, " ").replace(/\d+/g, "").trim();
-      suggestedName = String(body.name || localPart || "").trim();
-    }
-
-    // Deterministic playerId per Gmail so 1 Gmail = 1 unique identity per room
-    const emailHash = fnv1aHash("GMAIL::" + email).toString(36);
-    const playerId = "stu_" + emailHash;
-    const sessionToken = await signToken(
-      {
-        role: "student",
-        playerId,
-        email,
-        verifiedOAuth,
-        exp: Date.now() + 1000 * 60 * 60 * 24 * 14
-      },
-      secret
-    );
-
-    return jsonResp({
-      status: "ok",
-      student: {
-        playerId,
-        email,
-        suggestedName,
-        verifiedOAuth
-      },
-      sessionToken
-    });
-  }
-
-  // --------------------------------------------------------------------------
-  // 2. STUDENT JOIN ROOM & UPDATE PROFILE (NAME, CLASS, CHARACTER)
-  // --------------------------------------------------------------------------
-  if (action === "join_room" || action === "update_player_profile") {
-    const sess = await verifyToken(body.sessionToken, secret);
-    if (!sess || sess.role !== "student") {
-      return jsonResp({ status: "error", message: "Sesi Gmail belum aktif. Silakan masuk dengan Gmail terlebih dahulu." }, 401);
-    }
-
+  if (action === "student_quick_join") {
     const pin = String(body.pin || "").replace(/\D/g, "");
     const room = MEM.rooms[pin];
     if (!room) {
       return jsonResp({ status: "error", message: "Kode ruang " + (pin || "") + " tidak ditemukan. Periksa kembali 6 digit kode dari Guru." }, 404);
     }
 
-    const cleanName = String(body.name || "").trim().replace(/\s+/g, " ").slice(0, 48);
+    const cleanName = String(body.name || "").trim().replace(/\s+/g, " ").slice(0, 60);
     if (cleanName.length < 2) {
-      return jsonResp({ status: "error", message: "Nama lengkap minimal 2 karakter." }, 400);
+      return jsonResp({ status: "error", message: "Nama lengkap peserta minimal 2 karakter." }, 400);
     }
-    const classCode = canonicalClass(body.classCode);
-    const characterId = String(body.characterId || "raka-frame").trim();
+    const classCode = cleanClassLabel(body.classCode);
+    if (!classCode || classCode === "UMUM" && !String(body.classCode || "").trim()) {
+      return jsonResp({ status: "error", message: "Kelas peserta wajib diisi." }, 400);
+    }
+    const absentNumber = cleanAbsentNumber(body.absentNumber);
+    if (!absentNumber) {
+      return jsonResp({ status: "error", message: "Nomor absen wajib diisi." }, 400);
+    }
+    const characterId = sanitizeAvatarSpec(body.characterId);
 
-    const pk = `${pin}__${sess.playerId}`;
+    // Preserve existing session if updating profile in same room
+    let playerId = "";
+    if (body.sessionToken) {
+      const existingSess = await verifyToken(body.sessionToken, secret);
+      if (existingSess && existingSess.role === "student" && existingSess.playerId) {
+        playerId = existingSess.playerId;
+      }
+    }
+
+    if (!playerId) {
+      const clientKey = String(body.clientKey || "").trim().slice(0, 64);
+      const seedKey = clientKey
+        ? `DEV::${pin}::${clientKey}`
+        : `STU::${pin}::${classCode}::${absentNumber}::${cleanName.toLowerCase()}::${Date.now()}`;
+      playerId = "stu_" + fnv1aHash(seedKey).toString(36) + "_" + Math.abs(fnv1aHash(cleanName + absentNumber)).toString(36).slice(0, 4);
+    }
+
+    const sessionToken = await signToken(
+      {
+        role: "student",
+        playerId,
+        email: "",
+        exp: Date.now() + 1000 * 60 * 60 * 24 * 14
+      },
+      secret
+    );
+
+    const pk = `${pin}__${playerId}`;
     let player = MEM.players[pk];
     const nowIso = new Date().toISOString();
 
     if (player) {
       applyRoomCommandToPlayer(room, player);
       if (player.status === "kicked") {
-        return jsonResp({ status: "error", message: "Akun ini telah dikeluarkan dari ruang kuis oleh Guru." }, 403);
+        return jsonResp({ status: "error", message: "Peserta ini telah dikeluarkan dari ruang kuis oleh Guru." }, 403);
       }
-      // Allow profile rename/class/character update when in lobby or joining
-      if (player.status === "lobby" || action === "update_player_profile") {
+      if (player.status === "lobby" || body.allowProfileUpdate) {
         player.name = cleanName;
         player.classCode = classCode;
+        player.absentNumber = absentNumber;
         player.characterId = characterId;
       }
       if (room.status === "live" && player.status === "lobby") {
@@ -1127,13 +1037,23 @@ export async function onRequestPost(context) {
       if (room.status === "ended") {
         return jsonResp({ status: "error", message: "Sesi ruang kuis ini sudah ditutup oleh Guru." }, 403);
       }
+      const initialX = 12 + (fnv1aHash(playerId + "X") % 76);
+      const initialY = 26 + (fnv1aHash(playerId + "Y") % 58);
       player = {
         pin,
-        playerId: sess.playerId,
-        email: sess.email,
+        playerId,
+        email: "",
         name: cleanName,
         classCode,
+        absentNumber,
         characterId,
+        lobbyState: {
+          x: initialX,
+          y: initialY,
+          emote: "wave",
+          message: "Baru bergabung!",
+          emoteAt: Date.now()
+        },
         status: room.status === "live" ? "playing" : "lobby",
         joinedAt: nowIso,
         startedAt: room.status === "live" ? nowIso : "",
@@ -1158,17 +1078,17 @@ export async function onRequestPost(context) {
 
     scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
     const receiptToken = await signToken({ pin, player }, secret);
-
-    const canSendQuestions =
-      room.status === "live" &&
-      player.status === "playing";
+    const canSendQuestions = room.status === "live" && player.status === "playing";
 
     return jsonResp({
       status: "ok",
+      sessionToken,
       room: {
         pin: room.pin,
         quizTitle: room.quizTitle,
         subjectLabel: room.subjectLabel,
+        gradeLevel: room.gradeLevel || "",
+        kkm: Number(room.kkm ?? 75),
         hostName: room.hostName,
         status: room.status,
         startedAt: room.startedAt || null,
@@ -1179,6 +1099,197 @@ export async function onRequestPost(context) {
       player: sanitizePlayerForStudent(room, player),
       questions: canSendQuestions ? buildStudentQuestionsView(room, player.playerId) : [],
       receiptToken
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 1B. LEGACY GMAIL LOGIN (Kept for backward compatibility)
+  // --------------------------------------------------------------------------
+  if (action === "student_gmail_login") {
+    let email = "";
+    let suggestedName = "";
+    let verifiedOAuth = false;
+
+    if (body.googleIdToken) {
+      const gInfo = await verifyGoogleIdToken(body.googleIdToken);
+      if (!gInfo) {
+        return jsonResp({ status: "error", message: "Token login Google tidak valid." }, 401);
+      }
+      email = gInfo.email;
+      suggestedName = gInfo.name;
+      verifiedOAuth = true;
+    } else {
+      email = String(body.email || "").toLowerCase().trim();
+      const emailRegex = /^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i;
+      if (!emailRegex.test(email)) {
+        return jsonResp({ status: "error", message: "Format alamat email tidak valid." }, 400);
+      }
+      suggestedName = String(body.name || email.split("@")[0].replace(/[._-]+/g, " ")).trim();
+    }
+
+    const emailHash = fnv1aHash("GMAIL::" + email).toString(36);
+    const playerId = "stu_" + emailHash;
+    const sessionToken = await signToken(
+      { role: "student", playerId, email, verifiedOAuth, exp: Date.now() + 1000 * 60 * 60 * 24 * 14 },
+      secret
+    );
+
+    return jsonResp({
+      status: "ok",
+      student: { playerId, email, suggestedName, verifiedOAuth },
+      sessionToken
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 2. STUDENT PROFILE UPDATE IN LOBBY
+  // --------------------------------------------------------------------------
+  if (action === "join_room" || action === "update_player_profile") {
+    const sess = await verifyToken(body.sessionToken, secret);
+    if (!sess || sess.role !== "student") {
+      return jsonResp({ status: "error", message: "Sesi peserta belum aktif." }, 401);
+    }
+
+    const pin = String(body.pin || "").replace(/\D/g, "");
+    const room = MEM.rooms[pin];
+    if (!room) {
+      return jsonResp({ status: "error", message: "Kode ruang " + (pin || "") + " tidak ditemukan." }, 404);
+    }
+
+    const cleanName = String(body.name || "").trim().replace(/\s+/g, " ").slice(0, 60);
+    if (cleanName.length < 2) {
+      return jsonResp({ status: "error", message: "Nama lengkap minimal 2 karakter." }, 400);
+    }
+    const classCode = cleanClassLabel(body.classCode);
+    const absentNumber = cleanAbsentNumber(body.absentNumber || "01");
+    const characterId = sanitizeAvatarSpec(body.characterId);
+
+    const pk = `${pin}__${sess.playerId}`;
+    let player = MEM.players[pk];
+    const nowIso = new Date().toISOString();
+
+    if (player) {
+      applyRoomCommandToPlayer(room, player);
+      if (player.status === "kicked") {
+        return jsonResp({ status: "error", message: "Peserta telah dikeluarkan dari ruang kuis oleh Guru." }, 403);
+      }
+      if (player.status === "lobby" || action === "update_player_profile") {
+        player.name = cleanName;
+        player.classCode = classCode;
+        player.absentNumber = absentNumber;
+        player.characterId = characterId;
+      }
+      if (room.status === "live" && player.status === "lobby") {
+        player.status = "playing";
+        player.startedAt = player.startedAt || nowIso;
+      }
+      player.revision = Number(player.revision || 0) + 1;
+      player.updatedAt = nowIso;
+    } else {
+      if (room.status === "ended") {
+        return jsonResp({ status: "error", message: "Sesi ruang kuis ini sudah ditutup oleh Guru." }, 403);
+      }
+      player = {
+        pin,
+        playerId: sess.playerId,
+        email: sess.email || "",
+        name: cleanName,
+        classCode,
+        absentNumber,
+        characterId,
+        lobbyState: {
+          x: 15 + (fnv1aHash(sess.playerId + "X") % 70),
+          y: 28 + (fnv1aHash(sess.playerId + "Y") % 54),
+          emote: "wave",
+          message: "Siap!",
+          emoteAt: Date.now()
+        },
+        status: room.status === "live" ? "playing" : "lobby",
+        joinedAt: nowIso,
+        startedAt: room.status === "live" ? nowIso : "",
+        finishedAt: "",
+        answers: {},
+        answeredCount: 0,
+        correctCount: 0,
+        totalPoints: 0,
+        academicScore: 0,
+        streak: 0,
+        maxStreak: 0,
+        violations: [],
+        warningCount: 0,
+        extraAllowance: 0,
+        appliedCommandSeq: 0,
+        lockReason: "",
+        revision: 1,
+        updatedAt: nowIso
+      };
+      MEM.players[pk] = player;
+    }
+
+    scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
+    const receiptToken = await signToken({ pin, player }, secret);
+    const canSendQuestions = room.status === "live" && player.status === "playing";
+
+    return jsonResp({
+      status: "ok",
+      room: {
+        pin: room.pin,
+        quizTitle: room.quizTitle,
+        subjectLabel: room.subjectLabel,
+        gradeLevel: room.gradeLevel || "",
+        kkm: Number(room.kkm ?? 75),
+        hostName: room.hostName,
+        status: room.status,
+        startedAt: room.startedAt || null,
+        currentQuestionIndex: room.currentQuestionIndex || 0,
+        settings: room.settings,
+        peers: buildPublicLobbyPeers(room)
+      },
+      player: sanitizePlayerForStudent(room, player),
+      questions: canSendQuestions ? buildStudentQuestionsView(room, player.playerId) : [],
+      receiptToken
+    });
+  }
+
+  // --------------------------------------------------------------------------
+  // 2B. STUDENT INTERACTIVE WAITING ROOM ACTION (MOVE / EMOTE / WAVE)
+  // --------------------------------------------------------------------------
+  if (action === "player_lobby_action") {
+    const sess = await verifyToken(body.sessionToken, secret);
+    if (!sess || sess.role !== "student") {
+      return jsonResp({ status: "error", message: "Sesi tidak valid." }, 401);
+    }
+    const pin = String(body.pin || "").replace(/\D/g, "");
+    const room = MEM.rooms[pin];
+    if (!room) return jsonResp({ status: "error", message: "Ruang tidak ditemukan." }, 404);
+    const pk = `${pin}__${sess.playerId}`;
+    const player = MEM.players[pk];
+    if (!player) return jsonResp({ status: "error", message: "Peserta tidak ditemukan." }, 404);
+
+    if (room.status === "lobby") {
+      const allowedEmotes = ["wave", "jump", "cheer", "ready", "focus", "greet"];
+      const emote = allowedEmotes.includes(body.emote) ? body.emote : (player.lobbyState?.emote || "wave");
+      const message = String(body.message || "").trim().slice(0, 36);
+      const curX = Number(player.lobbyState?.x ?? 50);
+      const curY = Number(player.lobbyState?.y ?? 55);
+      const nextX = typeof body.x === "number" ? Math.max(8, Math.min(92, Math.round(body.x))) : curX;
+      const nextY = typeof body.y === "number" ? Math.max(22, Math.min(86, Math.round(body.y))) : curY;
+
+      player.lobbyState = {
+        x: nextX,
+        y: nextY,
+        emote,
+        message,
+        emoteAt: Date.now()
+      };
+      player.revision = Number(player.revision || 0) + 1;
+      player.updatedAt = new Date().toISOString();
+      scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
+    }
+
+    return jsonResp({
+      status: "ok",
+      peers: buildPublicLobbyPeers(room)
     });
   }
 
@@ -1199,7 +1310,6 @@ export async function onRequestPost(context) {
     const pk = `${pin}__${sess.playerId}`;
     let player = MEM.players[pk];
 
-    // Recover from HMAC-signed receiptToken if request landed on a cold edge isolate
     if (body.receiptToken) {
       const rec = await verifyToken(body.receiptToken, secret);
       if (rec && rec.pin === pin && rec.player && rec.player.playerId === sess.playerId) {
@@ -1232,10 +1342,7 @@ export async function onRequestPost(context) {
       scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player);
     }
 
-    const canSendQuestions =
-      room.status === "live" &&
-      player.status === "playing";
-
+    const canSendQuestions = room.status === "live" && player.status === "playing";
     const receiptToken = await signToken({ pin, player }, secret);
 
     return jsonResp({
@@ -1244,6 +1351,8 @@ export async function onRequestPost(context) {
         pin: room.pin,
         quizTitle: room.quizTitle,
         subjectLabel: room.subjectLabel,
+        gradeLevel: room.gradeLevel || "",
+        kkm: Number(room.kkm ?? 75),
         hostName: room.hostName,
         status: room.status,
         startedAt: room.startedAt || null,
@@ -1307,7 +1416,6 @@ export async function onRequestPost(context) {
       return jsonResp({ status: "error", message: "Soal tidak valid." }, 400);
     }
 
-    // Prevent re-answering an already locked question!
     if (!player.answers) player.answers = {};
     if (player.answers[questionId]) {
       const receiptToken = await signToken({ pin, player }, secret);
@@ -1384,7 +1492,6 @@ export async function onRequestPost(context) {
     return jsonResp({
       status: "ok",
       lockedQuestionId: questionId,
-      // Strict Mode NEVER leaks isCorrect or pointsDelta during exam!
       feedback: strict
         ? { mode: "strict_sealed" }
         : { mode: "arena_points", isCorrect, pointsEarned, streak: player.streak },
@@ -1394,7 +1501,7 @@ export async function onRequestPost(context) {
   }
 
   // --------------------------------------------------------------------------
-  // 5. PROCTORGUARD ANTI-CHEAT VIOLATION REPORT (2 WARNINGS -> 3RD LOCKS!)
+  // 5. PROCTORGUARD ANTI-CHEAT VIOLATION REPORT
   // --------------------------------------------------------------------------
   if (action === "report_violation") {
     const sess = await verifyToken(body.sessionToken, secret);
@@ -1443,11 +1550,11 @@ export async function onRequestPost(context) {
 
     if (countAsStrike && player.status !== "locked") {
       player.warningCount = Number(player.warningCount || 0) + 1;
+      const autoLock = !(room.settings && room.settings.autoLockOnCheat === false);
       const maxBaseWarnings = Number((room.settings && room.settings.maxWarnings) ?? 2);
       const maxAllowedWarnings = maxBaseWarnings + Number(player.extraAllowance || 0);
 
-      // Default maxAllowedWarnings = 2 -> Strikes 1 & 2 are warnings; Strike 3 (> 2) LOCKS!
-      if (player.warningCount > maxAllowedWarnings) {
+      if (autoLock && player.warningCount > maxAllowedWarnings) {
         player.status = "locked";
         player.lockReason = `Otomatis terkunci pada pelanggaran ke-${player.warningCount} (${vLabel})`;
       }
@@ -1511,48 +1618,178 @@ export async function onRequestPost(context) {
   }
 
   // ==========================================================================
-  // TEACHER STUDIO ENDPOINTS (PROTECTED)
+  // MULTI-TEACHER REGISTRATION & LOGIN ENDPOINTS
   // ==========================================================================
-  if (action === "teacher_login") {
-    const pin = String(body.pin || "").trim();
-    if (pin !== getTeacherPin(env)) {
-      return jsonResp({ status: "error", message: "PIN Guru tidak sesuai." }, 401);
+  if (action === "teacher_register") {
+    const name = String(body.teacherName || body.name || "").trim().replace(/\s+/g, " ").slice(0, 64);
+    const username = normalizeUsername(body.username);
+    const subject = String(body.subject || "Mata Pelajaran Umum").trim().slice(0, 64);
+    const password = String(body.password || "").trim();
+
+    if (name.length < 3) {
+      return jsonResp({ status: "error", message: "Nama lengkap guru minimal 3 karakter." }, 400);
     }
-    const teacherName = String(body.teacherName || "Adrian Muthi, S.Kom").trim();
+    if (username.length < 3) {
+      return jsonResp({ status: "error", message: "Username guru minimal 3 karakter (huruf/angka)." }, 400);
+    }
+    if (username === "admin") {
+      return jsonResp({ status: "error", message: "Username 'admin' dicadangkan untuk sistem sekolah." }, 400);
+    }
+    if (password.length < 4) {
+      return jsonResp({ status: "error", message: "Password atau PIN pribadi minimal 4 karakter." }, 400);
+    }
+
+    if (!Array.isArray(MEM.teachers)) MEM.teachers = [];
+    if (MEM.teachers.some(t => normalizeUsername(t.username) === username)) {
+      return jsonResp({ status: "error", message: "Username sudah terdaftar. Silakan masuk di tab Login Guru atau pilih username lain." }, 409);
+    }
+
+    const salt = bytesToBase64Url(crypto.getRandomValues(new Uint8Array(12)));
+    const passwordHash = await hashPassword(password, salt, secret);
+    const nowIso = new Date().toISOString();
+    const teacherId = "tch_" + fnv1aHash(username + "::" + nowIso).toString(36);
+
+    const newTeacher = {
+      id: teacherId,
+      username,
+      name,
+      subject,
+      salt,
+      passwordHash,
+      createdAt: nowIso,
+      updatedAt: nowIso
+    };
+    MEM.teachers.push(newTeacher);
+    MEM.teachersUpdatedAt = nowIso;
+
+    await pushCloudKey(env, "__QUIZ_TEACHERS_V1__", {
+      teachers: MEM.teachers,
+      updatedAt: nowIso
+    });
+
     const teacherToken = await signToken(
       {
         role: "teacher",
+        teacherId,
+        username,
+        name,
+        subject,
+        isAdmin: false,
+        exp: Date.now() + 1000 * 60 * 60 * 24 * 30
+      },
+      secret
+    );
+
+    return jsonResp({
+      status: "ok",
+      teacherId,
+      username,
+      teacherName: name,
+      subject,
+      isAdmin: false,
+      teacherToken
+    });
+  }
+
+  if (action === "teacher_login") {
+    const username = normalizeUsername(body.username || "");
+    const password = String(body.password || body.pin || "").trim();
+
+    // Path 1: Account login by username + password
+    if (username) {
+      const found = (MEM.teachers || []).find(t => normalizeUsername(t.username) === username);
+      if (!found) {
+        return jsonResp({ status: "error", message: "Akun guru tidak ditemukan. Periksa username atau daftar akun baru." }, 401);
+      }
+      const checkHash = await hashPassword(password, found.salt, secret);
+      if (checkHash !== found.passwordHash) {
+        return jsonResp({ status: "error", message: "Password atau PIN guru tidak sesuai." }, 401);
+      }
+      const teacherToken = await signToken(
+        {
+          role: "teacher",
+          teacherId: found.id,
+          username: found.username,
+          name: found.name,
+          subject: found.subject || "Mata Pelajaran Umum",
+          isAdmin: false,
+          exp: Date.now() + 1000 * 60 * 60 * 24 * 30
+        },
+        secret
+      );
+      return jsonResp({
+        status: "ok",
+        teacherId: found.id,
+        username: found.username,
+        teacherName: found.name,
+        subject: found.subject || "Mata Pelajaran Umum",
+        isAdmin: false,
+        teacherToken
+      });
+    }
+
+    // Path 2: School Admin PIN login (backward compatible)
+    if (password !== getTeacherPin(env)) {
+      return jsonResp({ status: "error", message: "PIN Admin Sekolah tidak sesuai." }, 401);
+    }
+    const teacherName = String(body.teacherName || "Admin Sekolah SMK Bina Bangsa").trim().slice(0, 64);
+    const subject = String(body.subject || "Semua Mata Pelajaran").trim().slice(0, 64);
+    const teacherToken = await signToken(
+      {
+        role: "teacher",
+        teacherId: "admin_school",
+        username: "admin",
         name: teacherName,
+        subject,
+        isAdmin: true,
         exp: Date.now() + 1000 * 60 * 60 * 24 * 14
       },
       secret
     );
     return jsonResp({
       status: "ok",
+      teacherId: "admin_school",
+      username: "admin",
       teacherName,
+      subject,
+      isAdmin: true,
       teacherToken
     });
   }
 
   const teacher = await requireTeacher(request, body, env, secret);
   if (!teacher) {
-    return jsonResp({ status: "error", message: "Akses khusus Guru. Silakan masukkan PIN Guru." }, 401);
+    return jsonResp({ status: "error", message: "Akses khusus Guru. Silakan masuk terlebih dahulu." }, 401);
   }
 
   // --------------------------------------------------------------------------
-  // T1. TEACHER DASHBOARD OVERVIEW (QUIZ BANK + ROOMS HISTORY)
+  // T1. TEACHER DASHBOARD OVERVIEW (OWN QUIZZES + SHARED TEMPLATES + OWN ROOMS)
   // --------------------------------------------------------------------------
   if (action === "teacher_overview") {
-    const unsealedBank = [];
+    const myQuizzes = [];
+    const templates = [];
+
     for (const sq of MEM.bank || []) {
-      unsealedBank.push(await unsealQuizForTeacher(sq, secret));
+      const unsealed = await unsealQuizForTeacher(sq, secret);
+      const isMine = teacher.isAdmin || unsealed.ownerId === teacher.teacherId;
+      if (isMine && !unsealed.isPublicTemplate) {
+        myQuizzes.push(unsealed);
+      } else if (unsealed.isPublicTemplate || unsealed.ownerId === "school_template") {
+        templates.push(unsealed);
+      } else if (teacher.isAdmin) {
+        myQuizzes.push(unsealed);
+      }
     }
 
     const roomSummaries = Object.values(MEM.rooms)
+      .filter(r => teacher.isAdmin || !r.hostId || r.hostId === teacher.teacherId)
       .sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")))
       .map(r => {
         const players = getPlayersForRoom(r.pin).filter(p => p.status !== "kicked");
-        players.forEach(p => applyRoomCommandToPlayer(r, p));
+        players.forEach(p => {
+          applyRoomCommandToPlayer(r, p);
+          recomputePlayerTotals(r, p);
+        });
         const finished = players.filter(p => p.status === "finished" || r.status === "ended");
         const locked = players.filter(p => p.status === "locked");
         const avgScore = finished.length
@@ -1565,6 +1802,9 @@ export async function onRequestPost(context) {
           quizTitle: r.quizTitle,
           subjectKey: r.subjectKey,
           subjectLabel: r.subjectLabel,
+          gradeLevel: r.gradeLevel || "",
+          kkm: Number(r.kkm ?? 75),
+          hostId: r.hostId || "admin_school",
           hostName: r.hostName,
           status: r.status,
           questionCount: (r.questionsPublic || []).length,
@@ -1582,7 +1822,15 @@ export async function onRequestPost(context) {
 
     return jsonResp({
       status: "ok",
-      quizzes: unsealedBank,
+      teacher: {
+        teacherId: teacher.teacherId,
+        username: teacher.username,
+        name: teacher.name,
+        subject: teacher.subject,
+        isAdmin: teacher.isAdmin
+      },
+      quizzes: myQuizzes,
+      templates,
       rooms: roomSummaries
     });
   }
@@ -1595,20 +1843,29 @@ export async function onRequestPost(context) {
     if (!qData || !qData.title || !Array.isArray(qData.questions) || qData.questions.length === 0) {
       return jsonResp({ status: "error", message: "Judul kuis dan minimal 1 soal wajib diisi." }, 400);
     }
+
+    const existingIdx = qData.id ? (MEM.bank || []).findIndex(x => x.id === qData.id) : -1;
+    const existing = existingIdx >= 0 ? MEM.bank[existingIdx] : null;
+    if (existing && !teacher.isAdmin && existing.ownerId !== teacher.teacherId) {
+      return jsonResp({ status: "error", message: "Anda hanya dapat mengubah kuis milik Anda sendiri. Gunakan tombol Salin untuk membuat versi Anda." }, 403);
+    }
+
     const nowIso = new Date().toISOString();
     const sealed = await sealQuizRecord(
       {
         ...qData,
-        id: qData.id || "quiz_" + Date.now().toString(36),
+        id: existing ? existing.id : ("quiz_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 5)),
+        ownerId: existing ? existing.ownerId : teacher.teacherId,
+        ownerName: existing ? existing.ownerName : teacher.name,
+        isPublicTemplate: Boolean(qData.isPublicTemplate && teacher.isAdmin),
+        createdAt: existing ? existing.createdAt : nowIso,
         updatedAt: nowIso
       },
       secret
     );
 
-    const idx = (MEM.bank || []).findIndex(x => x.id === sealed.id);
-    if (idx >= 0) {
-      sealed.createdAt = MEM.bank[idx].createdAt || nowIso;
-      MEM.bank[idx] = sealed;
+    if (existingIdx >= 0) {
+      MEM.bank[existingIdx] = sealed;
     } else {
       MEM.bank.unshift(sealed);
     }
@@ -1630,6 +1887,10 @@ export async function onRequestPost(context) {
   // --------------------------------------------------------------------------
   if (action === "teacher_delete_quiz") {
     const qid = String(body.quizId || "");
+    const target = (MEM.bank || []).find(x => x.id === qid);
+    if (target && !teacher.isAdmin && target.ownerId !== teacher.teacherId) {
+      return jsonResp({ status: "error", message: "Anda tidak memiliki izin menghapus kuis milik guru lain." }, 403);
+    }
     MEM.bank = (MEM.bank || []).filter(x => x.id !== qid);
     const nowIso = new Date().toISOString();
     MEM.bankUpdatedAt = nowIso;
@@ -1649,6 +1910,9 @@ export async function onRequestPost(context) {
     if (!sealedQuiz) {
       return jsonResp({ status: "error", message: "Kuis tidak ditemukan di Bank Soal." }, 404);
     }
+    if (!teacher.isAdmin && !sealedQuiz.isPublicTemplate && sealedQuiz.ownerId !== teacher.teacherId) {
+      return jsonResp({ status: "error", message: "Kuis ini milik guru lain." }, 403);
+    }
 
     let pin = "";
     for (let tries = 0; tries < 25; tries++) {
@@ -1662,12 +1926,14 @@ export async function onRequestPost(context) {
 
     const rawSet = body.settings || {};
     const settings = {
-      strictNoReveal: rawSet.strictNoReveal !== false, // default true (ketat anti-bocor)
-      showFinalScore: Boolean(rawSet.showFinalScore),  // default false until ended unless enabled
+      strictNoReveal: rawSet.strictNoReveal !== false,
+      showFinalScore: Boolean(rawSet.showFinalScore),
       shuffleQuestions: rawSet.shuffleQuestions !== false,
       shuffleOptions: rawSet.shuffleOptions !== false,
       requireFullscreen: rawSet.requireFullscreen !== false,
-      maxWarnings: Math.max(0, Math.min(5, Number(rawSet.maxWarnings ?? 2))), // default 2 warnings -> 3rd locks
+      autoLockOnCheat: rawSet.autoLockOnCheat !== false,
+      maxWarnings: Math.max(0, Math.min(5, Number(rawSet.maxWarnings ?? 2))),
+      interQuestionDelaySec: Math.max(1, Math.min(6, Number(rawSet.interQuestionDelaySec ?? 3) || 3)),
       pacingMode: rawSet.pacingMode === "instructor" ? "instructor" : "self",
       targetClass: String(rawSet.targetClass || "ALL")
     };
@@ -1679,6 +1945,9 @@ export async function onRequestPost(context) {
       quizTitle: sealedQuiz.title,
       subjectKey: sealedQuiz.subjectKey,
       subjectLabel: sealedQuiz.subjectLabel,
+      gradeLevel: sealedQuiz.gradeLevel || "",
+      kkm: Number(sealedQuiz.kkm ?? 75),
+      hostId: teacher.teacherId,
       hostName: String(body.hostName || teacher.name || "Guru SMK Bina Bangsa"),
       status: rawSet.startImmediately ? "live" : "lobby",
       currentQuestionIndex: 0,
@@ -1697,6 +1966,7 @@ export async function onRequestPost(context) {
       pin,
       quizTitle: room.quizTitle,
       subjectKey: room.subjectKey,
+      hostId: room.hostId,
       status: room.status,
       createdAt: nowIso,
       updatedAt: nowIso
@@ -1715,6 +1985,8 @@ export async function onRequestPost(context) {
         quizTitle: room.quizTitle,
         subjectKey: room.subjectKey,
         subjectLabel: room.subjectLabel,
+        gradeLevel: room.gradeLevel,
+        kkm: room.kkm,
         hostName: room.hostName,
         status: room.status,
         questionCount: room.questionsPublic.length,
@@ -1725,13 +1997,16 @@ export async function onRequestPost(context) {
   }
 
   // --------------------------------------------------------------------------
-  // T5. TEACHER ROOM DETAIL, LIVE LEADERBOARD, PROCTOR MONITOR & RESULTS DB
+  // T5. TEACHER ROOM DETAIL, LIVE LEADERBOARD, PROCTOR MONITOR & RESULTS TABLE
   // --------------------------------------------------------------------------
   if (action === "teacher_room_detail") {
     const pin = String(body.pin || "").replace(/\D/g, "");
     const room = MEM.rooms[pin];
     if (!room) {
       return jsonResp({ status: "error", message: "Ruang kuis " + pin + " tidak ditemukan." }, 404);
+    }
+    if (!teacher.isAdmin && room.hostId && room.hostId !== teacher.teacherId) {
+      return jsonResp({ status: "error", message: "Sesi ruang ini milik guru lain." }, 403);
     }
 
     const vault = (await decryptVault(room.answerVaultCipher, secret)) || {};
@@ -1749,11 +2024,11 @@ export async function onRequestPost(context) {
     const activePlayers = rawPlayers
       .filter(p => p.status !== "kicked")
       .sort((a, b) => {
+        if (b.academicScore !== a.academicScore) return b.academicScore - a.academicScore;
         if (b.totalPoints !== a.totalPoints) return b.totalPoints - a.totalPoints;
-        return b.academicScore - a.academicScore;
+        return String(a.absentNumber || "").localeCompare(String(b.absentNumber || ""), "id", { numeric: true });
       });
 
-    // Item analysis per question for Teacher only
     const itemAnalysis = questionsFull.map((q, idx) => {
       let attempts = 0;
       let correct = 0;
@@ -1780,6 +2055,8 @@ export async function onRequestPost(context) {
       };
     });
 
+    const kkm = Number(room.kkm ?? 75);
+
     return jsonResp({
       status: "ok",
       room: {
@@ -1788,6 +2065,8 @@ export async function onRequestPost(context) {
         quizTitle: room.quizTitle,
         subjectKey: room.subjectKey,
         subjectLabel: room.subjectLabel,
+        gradeLevel: room.gradeLevel || "",
+        kkm,
         hostName: room.hostName,
         status: room.status,
         currentQuestionIndex: room.currentQuestionIndex || 0,
@@ -1799,31 +2078,42 @@ export async function onRequestPost(context) {
       },
       questions: questionsFull,
       itemAnalysis,
-      players: activePlayers.map((p, idx) => ({
-        rank: idx + 1,
-        playerId: p.playerId,
-        email: p.email,
-        name: p.name,
-        classCode: p.classCode,
-        characterId: p.characterId,
-        status: room.status === "ended" && p.status === "playing" ? "finished" : p.status,
-        lockReason: p.lockReason || "",
-        warningCount: Number(p.warningCount || 0),
-        maxWarnings: Number((room.settings && room.settings.maxWarnings) ?? 2) + Number(p.extraAllowance || 0),
-        extraAllowance: Number(p.extraAllowance || 0),
-        answeredCount: Number(p.answeredCount || 0),
-        correctCount: Number(p.correctCount || 0),
-        totalQuestions: questionsFull.length,
-        academicScore: Number(p.academicScore || 0),
-        totalPoints: Number(p.totalPoints || 0),
-        streak: Number(p.streak || 0),
-        maxStreak: Number(p.maxStreak || 0),
-        joinedAt: p.joinedAt,
-        startedAt: p.startedAt,
-        finishedAt: p.finishedAt,
-        violations: Array.isArray(p.violations) ? p.violations : [],
-        answers: p.answers || {}
-      }))
+      players: activePlayers.map((p, idx) => {
+        const answered = Number(p.answeredCount || 0);
+        const correct = Number(p.correctCount || 0);
+        const wrong = Math.max(0, answered - correct);
+        const effStatus = room.status === "ended" && p.status === "playing" ? "finished" : p.status;
+        return {
+          rank: idx + 1,
+          playerId: p.playerId,
+          email: p.email || "",
+          name: p.name,
+          classCode: p.classCode,
+          absentNumber: p.absentNumber || "-",
+          characterId: p.characterId,
+          lobbyState: p.lobbyState || null,
+          status: effStatus,
+          lockReason: p.lockReason || "",
+          warningCount: Number(p.warningCount || 0),
+          maxWarnings: Number((room.settings && room.settings.maxWarnings) ?? 2) + Number(p.extraAllowance || 0),
+          extraAllowance: Number(p.extraAllowance || 0),
+          answeredCount: answered,
+          correctCount: correct,
+          wrongCount: wrong,
+          totalQuestions: questionsFull.length,
+          academicScore: Number(p.academicScore || 0),
+          passedKkm: Number(p.academicScore || 0) >= kkm,
+          totalPoints: Number(p.totalPoints || 0),
+          streak: Number(p.streak || 0),
+          maxStreak: Number(p.maxStreak || 0),
+          durationSec: computeDurationSec(p.startedAt, p.finishedAt),
+          joinedAt: p.joinedAt,
+          startedAt: p.startedAt,
+          finishedAt: p.finishedAt,
+          violations: Array.isArray(p.violations) ? p.violations : [],
+          answers: p.answers || {}
+        };
+      })
     });
   }
 
@@ -1834,6 +2124,9 @@ export async function onRequestPost(context) {
     const pin = String(body.pin || "").replace(/\D/g, "");
     const room = MEM.rooms[pin];
     if (!room) return jsonResp({ status: "error", message: "Ruang tidak ditemukan." }, 404);
+    if (!teacher.isAdmin && room.hostId && room.hostId !== teacher.teacherId) {
+      return jsonResp({ status: "error", message: "Anda tidak memiliki izin mengendalikan ruang milik guru lain." }, 403);
+    }
 
     const cmd = String(body.command || "");
     const nowIso = new Date().toISOString();
@@ -1887,7 +2180,6 @@ export async function onRequestPost(context) {
       const baseMax = Number((room.settings && room.settings.maxWarnings) ?? 2);
 
       if (cmd === "unlock_player") {
-        // Grant enough allowance so current warningCount is allowed + 1 final grace before locking again
         const neededExtra = Math.max(curExtra + 1, curWarns - baseMax);
         room.playerOverrides[pid] = {
           action: "unlock",

@@ -1,16 +1,16 @@
 {
   "id": "/?source=pwa",
-  "name": "Quiz Arena SMK Bina Bangsa",
-  "short_name": "Quiz DKV",
-  "description": "Ruang Kuis Interaktif Real-Time & Pengawas Anti-Curang Jurusan DKV SMK Bina Bangsa.",
+  "name": "RuangKuis · SMK Bina Bangsa",
+  "short_name": "RuangKuis",
+  "description": "Platform kuis kelas live multi-guru semua mata pelajaran bergaya Wayground dengan impor soal Word (.docx), ruang tunggu karakter siswa SMA/SMK, dan pengawas anti-curang.",
   "lang": "id",
   "dir": "ltr",
   "start_url": "/?source=pwa",
   "scope": "/",
   "display": "standalone",
   "orientation": "any",
-  "theme_color": "#C93B0B",
-  "background_color": "#F6F4EE",
+  "theme_color": "#6538e8",
+  "background_color": "#f6f6fe",
   "categories": ["education"],
   "icons": [
     {

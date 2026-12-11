@@ -1,18 +1,24 @@
 /**
- * Quiz Arena SMK Bina Bangsa (quiz.smkbinabangsa.biz.id)
- * Main Frontend Controller: Student Arena + ProctorGuard UI + Teacher Studio & Cloud DB
+ * RuangKuis SMK Bina Bangsa (quiz.smkbinabangsa.biz.id)
+ * Main Frontend Controller:
+ * - Instant Student Join (Code + Nama + Kelas + No. Absen, no Gmail required)
+ * - SMA/SMK Uniform Character Customizer & Animated Interactive Waiting Room
+ * - Wayground-style Focused Arena (Question & Options Only + Inter-Question Pause)
+ * - ProctorGuard Anti-Cheat Monitor & Lock/Unlock Flow
+ * - Multi-Teacher Auth (Register / Login / Admin PIN), Manual 1-by-1 Builder,
+ *   Word (.docx) Importer & Exporter, and Complete Filterable Results Table.
  */
 (function () {
   "use strict";
 
   const API_URL = "/api/quiz";
 
-  const LS_THEME = "BB_QUIZ_THEME_V1";
-  const LS_SOUND = "BB_QUIZ_SOUND_V1";
-  const LS_STUDENT = "BB_QUIZ_STUDENT_V1";
-  const LS_TEACHER = "BB_QUIZ_TEACHER_V1";
-  const LS_CONFIG = "BB_QUIZ_CONFIG_V1";
-  const LS_RECEIPT_PREFIX = "BB_QUIZ_RECEIPT_";
+  const LS_THEME = "RK_THEME_V2";
+  const LS_SOUND = "RK_SOUND_V2";
+  const LS_STUDENT = "RK_STUDENT_V2";
+  const LS_TEACHER = "RK_TEACHER_V2";
+  const LS_CLIENT_KEY = "RK_CLIENT_KEY_V2";
+  const LS_RECEIPT_PREFIX = "RK_RECEIPT_";
 
   const SUBJECT_META = {
     editing_audio_video: { code: "EAV", label: "Editing Audio & Video (XI DKV)" },
@@ -20,23 +26,33 @@
     dkv_x: { code: "DKVX", label: "Dasar-Dasar DKV (X DKV)" }
   };
 
+  function getOrCreateClientKey() {
+    try {
+      let k = localStorage.getItem(LS_CLIENT_KEY);
+      if (!k) {
+        k = "dev_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 10);
+        localStorage.setItem(LS_CLIENT_KEY, k);
+      }
+      return k;
+    } catch (e) {
+      return "dev_" + Math.random().toString(36).slice(2, 10);
+    }
+  }
+
   const state = {
-    mode: "student", // "student" | "teacher"
+    mode: "student",
     theme: "light",
     soundOn: true,
-    config: {
-      shareDomainPref: "auto",
-      googleClientId: ""
-    },
+    clientKey: getOrCreateClientKey(),
 
     // Student state
     student: {
-      email: "",
       playerId: "",
       sessionToken: "",
       name: "",
-      classCode: "XI DKV 1",
-      characterId: "raka-frame"
+      classCode: "",
+      absentNumber: "",
+      avatar: null // normalized QuizCharacters config
     },
     pendingPin: "",
     activePin: "",
@@ -48,9 +64,12 @@
     questionStartedAt: 0,
     questionDeadlineAt: 0,
     questionTimerId: null,
+    intermissionTimerId: null,
     submittingAnswer: false,
     studentPollTimer: null,
     countdownShownForPin: "",
+    inCountdown: false,
+    studentLobbyStage: null,
 
     // QR scanner state
     qrStream: null,
@@ -59,16 +78,31 @@
     // Teacher state
     teacher: {
       token: "",
-      name: "Adrian Muthi, S.Kom"
+      teacherId: "",
+      username: "",
+      name: "",
+      subject: "",
+      isAdmin: false
     },
     teacherTab: "bank", // "bank" | "live" | "history"
-    liveSubTab: "arena", // "arena" | "proctor" | "analysis"
+    liveSubTab: "arena", // "arena" | "proctor" | "results" | "analysis"
     quizzes: [],
+    templates: [],
     roomsSummary: [],
     activeTeacherPin: "",
     activeRoomDetail: null,
     teacherPollTimer: null,
-    builderQuestions: []
+    teacherLobbyStage: null,
+    builderQuestions: [],
+    docxDraft: null, // parsed Word result awaiting confirmation
+
+    // Results table filter/sort state
+    resultsFilter: {
+      search: "",
+      classCode: "ALL",
+      honesty: "ALL",
+      sortBy: "rank"
+    }
   };
 
   // ==========================================================================
@@ -103,8 +137,13 @@
   }
 
   function getShareBaseOrigin() {
-    if (state.config.shareDomainPref === "quiz_subdomain") {
-      return "https://quiz.smkbinabangsa.biz.id";
+    const host = (window.location.hostname || "").toLowerCase();
+    const path = window.location.pathname || "/";
+    if (path.startsWith("/quiz")) {
+      return window.location.origin + "/quiz";
+    }
+    if (host === "quiz.smkbinabangsa.biz.id" || host.startsWith("quiz.")) {
+      return window.location.origin;
     }
     return window.location.origin;
   }
@@ -112,6 +151,14 @@
   function buildJoinLink(pin) {
     const base = getShareBaseOrigin().replace(/\/+$/, "");
     return `${base}/?pin=${encodeURIComponent(pin)}`;
+  }
+
+  function formatDurationSec(sec) {
+    if (sec === null || sec === undefined || Number.isNaN(Number(sec))) return "-";
+    const s = Math.max(0, Math.round(Number(sec)));
+    const m = Math.floor(s / 60);
+    const rem = s % 60;
+    return m > 0 ? `${m}m ${String(rem).padStart(2, "0")}d` : `${rem}d`;
   }
 
   function showToast(msg) {
@@ -126,7 +173,7 @@
     reg.appendChild(item);
     setTimeout(() => {
       if (item.parentNode) item.parentNode.removeChild(item);
-    }, 2600);
+    }, 2800);
   }
 
   function setGlobalBanner(message, isError, retryFn) {
@@ -142,7 +189,7 @@
     if (typeof retryFn === "function") {
       const btn = document.createElement("button");
       btn.type = "button";
-      btn.className = "btn btn-sm";
+      btn.className = "btn plain compact";
       btn.textContent = "Coba Lagi";
       btn.addEventListener("click", retryFn);
       el.appendChild(btn);
@@ -165,33 +212,42 @@
       osc.connect(gain);
       gain.connect(audioCtx.destination);
 
-      if (kind === "lock") {
+      if (kind === "lock" || kind === "correct") {
         osc.type = "triangle";
-        osc.frequency.setValueAtTime(520, now);
-        osc.frequency.setValueAtTime(680, now + 0.06);
-        gain.gain.setValueAtTime(0.12, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.18);
+        osc.frequency.setValueAtTime(523, now);
+        osc.frequency.setValueAtTime(659, now + 0.07);
+        osc.frequency.setValueAtTime(784, now + 0.14);
+        gain.gain.setValueAtTime(0.11, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.25);
         osc.start(now);
-        osc.stop(now + 0.19);
+        osc.stop(now + 0.26);
+      } else if (kind === "wrong") {
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(310, now);
+        osc.frequency.setValueAtTime(240, now + 0.11);
+        gain.gain.setValueAtTime(0.12, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.24);
+        osc.start(now);
+        osc.stop(now + 0.25);
       } else if (kind === "tick") {
         osc.type = "sine";
-        osc.frequency.setValueAtTime(440, now);
-        gain.gain.setValueAtTime(0.1, now);
-        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.12);
+        osc.frequency.setValueAtTime(460, now);
+        gain.gain.setValueAtTime(0.09, now);
+        gain.gain.exponentialRampToValueAtTime(0.001, now + 0.11);
         osc.start(now);
-        osc.stop(now + 0.13);
+        osc.stop(now + 0.12);
       } else if (kind === "go") {
         osc.type = "triangle";
         osc.frequency.setValueAtTime(784, now);
-        gain.gain.setValueAtTime(0.16, now);
+        gain.gain.setValueAtTime(0.14, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.28);
         osc.start(now);
         osc.stop(now + 0.29);
       } else if (kind === "warn" || kind === "alarm") {
         osc.type = "sawtooth";
         osc.frequency.setValueAtTime(320, now);
-        osc.frequency.setValueAtTime(240, now + 0.15);
-        gain.gain.setValueAtTime(0.18, now);
+        osc.frequency.setValueAtTime(235, now + 0.15);
+        gain.gain.setValueAtTime(0.15, now);
         gain.gain.exponentialRampToValueAtTime(0.001, now + 0.36);
         osc.start(now);
         osc.stop(now + 0.38);
@@ -205,6 +261,8 @@
     try {
       localStorage.setItem(LS_THEME, state.theme);
     } catch (e) {}
+    const btn = $("btnToggleTheme");
+    if (btn) btn.setAttribute("aria-pressed", state.theme === "dark" ? "true" : "false");
     const svg = $("iconThemeSvg");
     if (svg) {
       svg.innerHTML = state.theme === "dark"
@@ -214,6 +272,8 @@
   }
 
   function applySoundUI() {
+    const btn = $("btnToggleSound");
+    if (btn) btn.setAttribute("aria-pressed", state.soundOn ? "true" : "false");
     const svg = $("iconSoundSvg");
     if (!svg) return;
     svg.innerHTML = state.soundOn
@@ -258,6 +318,18 @@
     } catch (e) {
       return "";
     }
+  }
+
+  function saveStudentLocal() {
+    try {
+      localStorage.setItem(LS_STUDENT, JSON.stringify(state.student));
+    } catch (e) {}
+  }
+
+  function saveTeacherLocal() {
+    try {
+      localStorage.setItem(LS_TEACHER, JSON.stringify(state.teacher));
+    } catch (e) {}
   }
 
   // ==========================================================================
@@ -306,6 +378,7 @@
     });
 
     const isArena = viewId === "viewStudentArena";
+    document.body.setAttribute("data-screen", isArena ? "quiz" : "start");
     const topbar = $("appTopbar");
     if (topbar) topbar.hidden = isArena;
 
@@ -314,117 +387,45 @@
     }
     if (!isArena) {
       stopQuestionTimer();
+      stopIntermissionTimer();
     }
 
     const navStu = $("btnNavStudent");
     const navTea = $("btnNavTeacher");
     if (viewId === "viewTeacherStudio") {
       state.mode = "teacher";
-      navTea.classList.add("btn-primary");
       navTea.setAttribute("aria-current", "page");
-      navStu.classList.remove("btn-primary");
       navStu.removeAttribute("aria-current");
     } else {
       state.mode = "student";
-      navStu.classList.add("btn-primary");
       navStu.setAttribute("aria-current", "page");
-      navTea.classList.remove("btn-primary");
       navTea.removeAttribute("aria-current");
     }
   }
 
   // ==========================================================================
-  // STUDENT GMAIL LOGIN & GOOGLE IDENTITY SERVICES
+  // HERO CHARACTERS SHOWCASE (VIEW 1)
   // ==========================================================================
-  function saveStudentLocal() {
-    try {
-      localStorage.setItem(LS_STUDENT, JSON.stringify(state.student));
-    } catch (e) {}
-  }
-
-  function renderGmailAuthBar() {
-    const loggedIn = Boolean(state.student.email && state.student.sessionToken);
-    $("gmailStatusTitle").textContent = loggedIn ? "Terhubung dengan Akun Gmail" : "Belum Masuk Akun Gmail";
-    $("gmailStatusEmail").textContent = loggedIn
-      ? `${state.student.email}${state.student.name ? " (" + state.student.name + ")" : ""}`
-      : "Wajib masuk Gmail sebelum bergabung ke ruang tunggu";
-    $("btnOpenGmailModal").textContent = loggedIn ? "Ubah Email" : "Masuk dengan Gmail";
-    $("btnOpenGmailModal").className = loggedIn ? "btn btn-sm" : "btn btn-sm btn-primary";
-    $("btnLogoutGmail").hidden = !loggedIn;
-  }
-
-  function tryInitGoogleGsi() {
-    const cid = String(state.config.googleClientId || "").trim();
-    const wrap = $("googleGsiButtonWrap");
-    if (!cid || !wrap) {
-      if (wrap) wrap.hidden = true;
-      return;
+  function renderHeroShowcase() {
+    if (!window.QuizCharacters) return;
+    const maleBox = $("heroStudentMale");
+    const femaleBox = $("heroStudentFemale");
+    if (maleBox) {
+      maleBox.innerHTML = window.QuizCharacters.renderAvatarSVG(
+        { gender: "male", hair: "undercut", skin: "t2", hairColor: "h1", glasses: "square", expr: "excited", bottom: "pants" },
+        { mode: "full", size: 120, decorative: true }
+      );
     }
-    if (!document.getElementById("gsiClientScript")) {
-      const sc = document.createElement("script");
-      sc.id = "gsiClientScript";
-      sc.src = "https://accounts.google.com/gsi/client";
-      sc.async = true;
-      sc.defer = true;
-      sc.onload = () => renderGsiButton(cid);
-      document.head.appendChild(sc);
-    } else if (window.google && window.google.accounts && window.google.accounts.id) {
-      renderGsiButton(cid);
-    }
-  }
-
-  function renderGsiButton(clientId) {
-    if (!window.google || !window.google.accounts || !window.google.accounts.id) return;
-    const wrap = $("googleGsiButtonWrap");
-    wrap.hidden = false;
-    wrap.innerHTML = "";
-    window.google.accounts.id.initialize({
-      client_id: clientId,
-      callback: async resp => {
-        if (resp && resp.credential) {
-          await completeStudentGmailLogin({ googleIdToken: resp.credential });
-        }
-      }
-    });
-    window.google.accounts.id.renderButton(wrap, {
-      theme: "outline",
-      size: "large",
-      text: "signin_with",
-      width: 320
-    });
-  }
-
-  async function completeStudentGmailLogin(authPayload) {
-    const btn = $("btnSubmitGmailLogin");
-    if (btn) btn.disabled = true;
-    try {
-      const res = await apiPost({
-        action: "student_gmail_login",
-        ...authPayload
-      });
-      state.student.email = res.student.email;
-      state.student.playerId = res.student.playerId;
-      state.student.sessionToken = res.sessionToken;
-      if (!state.student.name && res.student.suggestedName) {
-        state.student.name = res.student.suggestedName.toUpperCase();
-      }
-      saveStudentLocal();
-      renderGmailAuthBar();
-      closeModal("modalGmailAuth");
-      showToast("Berhasil masuk sebagai " + state.student.email);
-
-      if (state.pendingPin) {
-        openProfileCustomizationView(state.pendingPin);
-      }
-    } catch (err) {
-      showToast(err.message || "Gagal memverifikasi Gmail.");
-    } finally {
-      if (btn) btn.disabled = false;
+    if (femaleBox) {
+      femaleBox.innerHTML = window.QuizCharacters.renderAvatarSVG(
+        { gender: "female", hair: "hijab_white", skin: "t1", hairColor: "h1", glasses: "round", expr: "smile", bottom: "pants" },
+        { mode: "full", size: 120, decorative: true }
+      );
     }
   }
 
   // ==========================================================================
-  // STUDENT PIN / QR / LINK JOIN & PROFILE CHARACTER PICKER
+  // STUDENT PIN JOIN & SMA/SMK CHARACTER CUSTOMIZATION (NO GMAIL REQUIRED)
   // ==========================================================================
   async function handlePinJoinAttempt(rawVal) {
     const pin = extractPinFromInput(rawVal);
@@ -434,7 +435,7 @@
       return;
     }
 
-    setGlobalBanner("Memeriksa kode ruang kuis " + pin + "...", false);
+    setGlobalBanner("Memeriksa kode ruang kuis " + formatPinDisplay(pin) + "...", false);
     try {
       const res = await fetch(`${API_URL}?action=room_lookup&pin=${encodeURIComponent(pin)}`);
       const data = await res.json();
@@ -445,14 +446,6 @@
       }
       state.pendingPin = pin;
       state.room = data.room;
-
-      if (!state.student.email || !state.student.sessionToken) {
-        $("inputGmailAddress").value = state.student.email || "";
-        openModal("modalGmailAuth");
-        tryInitGoogleGsi();
-        return;
-      }
-
       openProfileCustomizationView(pin);
     } catch (err) {
       setGlobalBanner(
@@ -468,11 +461,10 @@
     if (!dl || !window.BinaBangsaDB || typeof window.BinaBangsaDB.bootstrapDb !== "function") return;
     try {
       const db = window.BinaBangsaDB.bootstrapDb(window.RAW_STUDENTS || {});
-      const cls = window.BinaBangsaDB.canonicalClassCode
-        ? window.BinaBangsaDB.canonicalClassCode(classCode)
-        : classCode;
+      const normCls = String(classCode || "").trim().toUpperCase();
       const names = (db.students || [])
-        .filter(s => s.status !== "keluar" && s.classCode === cls)
+        .filter(s => s.status !== "keluar" && (!normCls || String(s.classCode || "").toUpperCase() === normCls))
+        .slice(0, 120)
         .map(s => `<option value="${escapeHtml(s.name)}"></option>`)
         .join("");
       dl.innerHTML = names;
@@ -482,86 +474,168 @@
   function openProfileCustomizationView(pin) {
     state.pendingPin = pin;
     $("profileRoomBadge").textContent = "RUANG " + formatPinDisplay(pin);
-    if (state.room && state.room.quizTitle) {
-      $("profileRoomSub").textContent = `${state.room.quizTitle} (${state.room.subjectLabel || "DKV"})`;
+    if (state.room) {
+      $("profileSubjectTag").textContent = state.room.subjectLabel || "Semua Mapel";
+      $("profileRoomSub").textContent = `${state.room.quizTitle || "Kuis Live"} · Guru: ${state.room.hostName || "Guru Pengampu"}`;
     }
-    $("profileEmailTag").textContent = state.student.email;
-    $("inputStudentName").value = state.student.name || "";
-    $("selectStudentClass").value = state.student.classCode || "XI DKV 1";
-    populateRosterDatalist($("selectStudentClass").value);
 
-    renderCharacterPicker();
-    updateProfileSelectedCharPreview();
+    $("inputStudentName").value = state.student.name || "";
+    $("inputStudentClass").value = state.student.classCode || "";
+    $("inputStudentAbsent").value = state.student.absentNumber || "";
+    $("profileFormError").hidden = true;
+
+    if (!state.student.avatar && window.QuizCharacters) {
+      state.student.avatar = window.QuizCharacters.normalizeConfig(null);
+    }
+    populateRosterDatalist($("inputStudentClass").value);
+    renderAvatarCustomizerControls();
+    updateProfileLivePreview();
     showView("viewStudentProfile");
+    $("inputStudentName").focus();
   }
 
-  function renderCharacterPicker() {
-    const grid = $("charPickerGrid");
-    if (!grid || !window.QuizCharacters) return;
-    const list = window.QuizCharacters.list;
-    grid.innerHTML = list
-      .map(ch => {
-        const active = ch.id === state.student.characterId;
-        return (
-          `<button type="button" class="char-tile" data-char-id="${escapeHtml(ch.id)}" aria-pressed="${active ? "true" : "false"}">` +
-          window.QuizCharacters.renderSVG(ch.id, 54, true) +
-          `<span class="char-tile-name">${escapeHtml(ch.name)}</span>` +
-          `<span class="char-tile-role">${escapeHtml(ch.role)}</span>` +
-          `</button>`
-        );
-      })
-      .join("");
+  function renderAvatarCustomizerControls() {
+    if (!window.QuizCharacters) return;
+    const QC = window.QuizCharacters;
+    const cfg = QC.normalizeConfig(state.student.avatar);
+    state.student.avatar = cfg;
 
-    grid.querySelectorAll(".char-tile").forEach(btn => {
+    // 1. Gender
+    $("avatarGenderRow").innerHTML = QC.GENDERS.map(g =>
+      `<button type="button" class="chip" data-av-field="gender" data-av-val="${g.id}" aria-pressed="${cfg.gender === g.id ? "true" : "false"}">${escapeHtml(g.label)}</button>`
+    ).join("");
+
+    // Bottom uniform (Celana Abu-Abu / Rok Abu-Abu when female)
+    const bottomGrp = $("avatarBottomGroup");
+    if (cfg.gender === "female") {
+      bottomGrp.hidden = false;
+      $("avatarBottomRow").innerHTML = QC.BOTTOMS.map(b =>
+        `<button type="button" class="chip" data-av-field="bottom" data-av-val="${b.id}" aria-pressed="${cfg.bottom === b.id ? "true" : "false"}">${escapeHtml(b.label)}</button>`
+      ).join("");
+    } else {
+      bottomGrp.hidden = true;
+    }
+
+    // 2. Hairstyles for active gender
+    const hairList = QC.HAIR_STYLES[cfg.gender] || QC.HAIR_STYLES.male;
+    $("avatarHairRow").innerHTML = hairList.map(h =>
+      `<button type="button" class="chip" data-av-field="hair" data-av-val="${h.id}" aria-pressed="${cfg.hair === h.id ? "true" : "false"}">${escapeHtml(h.label)}</button>`
+    ).join("");
+
+    // Skin tones
+    $("avatarSkinRow").innerHTML = QC.SKIN_TONES.map(s =>
+      `<button type="button" class="swatch-btn" data-av-field="skin" data-av-val="${s.id}" aria-pressed="${cfg.skin === s.id ? "true" : "false"}" aria-label="Warna kulit ${escapeHtml(s.label)}" title="${escapeHtml(s.label)}" style="background:${s.fill};"></button>`
+    ).join("");
+
+    // Hair color (hidden if hijab)
+    const isHijab = cfg.hair === "hijab_white" || cfg.hair === "hijab_grey";
+    $("avatarHairColorGroup").hidden = isHijab;
+    if (!isHijab) {
+      $("avatarHairColorRow").innerHTML = QC.HAIR_COLORS.map(h =>
+        `<button type="button" class="swatch-btn" data-av-field="hairColor" data-av-val="${h.id}" aria-pressed="${cfg.hairColor === h.id ? "true" : "false"}" aria-label="Warna rambut ${escapeHtml(h.label)}" title="${escapeHtml(h.label)}" style="background:${h.fill};"></button>`
+      ).join("");
+    }
+
+    // 3. Glasses
+    $("avatarGlassesRow").innerHTML = QC.GLASSES_STYLES.map(g =>
+      `<button type="button" class="chip" data-av-field="glasses" data-av-val="${g.id}" aria-pressed="${cfg.glasses === g.id ? "true" : "false"}">${escapeHtml(g.label)}</button>`
+    ).join("");
+
+    // 4. Expressions
+    $("avatarExprRow").innerHTML = QC.EXPRESSIONS.map(ex =>
+      `<button type="button" class="chip" data-av-field="expr" data-av-val="${ex.id}" aria-pressed="${cfg.expr === ex.id ? "true" : "false"}">${escapeHtml(ex.label)}</button>`
+    ).join("");
+
+    // Wire click handlers
+    document.querySelectorAll("[data-av-field]").forEach(btn => {
       btn.addEventListener("click", () => {
-        state.student.characterId = btn.getAttribute("data-char-id") || "raka-frame";
+        const field = btn.getAttribute("data-av-field");
+        const val = btn.getAttribute("data-av-val");
+        const next = { ...state.student.avatar, [field]: val };
+        if (field === "gender") {
+          const validH = QC.HAIR_STYLES[val] || QC.HAIR_STYLES.male;
+          next.hair = validH[0].id;
+          if (val === "male") next.bottom = "pants";
+        }
+        state.student.avatar = QC.normalizeConfig(next);
         saveStudentLocal();
-        grid.querySelectorAll(".char-tile").forEach(b => {
-          b.setAttribute("aria-pressed", b === btn ? "true" : "false");
-        });
-        updateProfileSelectedCharPreview();
+        renderAvatarCustomizerControls();
+        updateProfileLivePreview();
       });
     });
   }
 
-  function updateProfileSelectedCharPreview() {
+  function updateProfileLivePreview() {
     if (!window.QuizCharacters) return;
-    const ch = window.QuizCharacters.get(state.student.characterId);
-    $("profileBigAvatarBox").innerHTML = window.QuizCharacters.renderSVG(ch.id, 92, false);
-    $("profileCharName").textContent = ch.name;
-    $("profileCharRole").textContent = ch.role;
+    const QC = window.QuizCharacters;
+    const cfg = QC.normalizeConfig(state.student.avatar);
+    $("profileBigAvatarBox").innerHTML = QC.renderAvatarSVG(cfg, { mode: "full", size: 152, decorative: false });
+    const nm = $("inputStudentName").value.trim() || "Nama Siswa";
+    const cl = $("inputStudentClass").value.trim().toUpperCase() || "Kelas";
+    const ab = $("inputStudentAbsent").value.trim() || "-";
+    $("profilePreviewName").textContent = nm;
+    $("profilePreviewMeta").textContent = `${cl} · No. Absen ${ab}`;
+    $("profileCharSummary").textContent = QC.describeConfig(cfg);
   }
 
   async function submitProfileAndEnterRoom(e) {
     if (e) e.preventDefault();
+    const errEl = $("profileFormError");
+    errEl.hidden = true;
+
     const cleanName = $("inputStudentName").value.trim().replace(/\s+/g, " ");
+    const cleanClass = $("inputStudentClass").value.trim().replace(/\s+/g, " ").toUpperCase();
+    const cleanAbsent = $("inputStudentAbsent").value.trim();
+
     if (cleanName.length < 2) {
-      showToast("Ketik nama lengkap Anda minimal 2 huruf.");
+      errEl.textContent = "Ketik nama lengkap Anda minimal 2 huruf.";
+      errEl.hidden = false;
       $("inputStudentName").focus();
       return;
     }
+    if (!cleanClass) {
+      errEl.textContent = "Isi kelas Anda (contoh: XI TKJ 1, X DKV 2, XII IPA 1).";
+      errEl.hidden = false;
+      $("inputStudentClass").focus();
+      return;
+    }
+    if (!cleanAbsent) {
+      errEl.textContent = "Isi nomor absen Anda (contoh: 14).";
+      errEl.hidden = false;
+      $("inputStudentAbsent").focus();
+      return;
+    }
+
     state.student.name = cleanName;
-    state.student.classCode = $("selectStudentClass").value || "XI DKV 1";
+    state.student.classCode = cleanClass;
+    state.student.absentNumber = cleanAbsent;
+    const serializedAvatar = window.QuizCharacters.serializeConfig(state.student.avatar);
     saveStudentLocal();
 
     const pin = state.pendingPin || state.activePin;
     const btn = $("btnSaveProfileAndJoin");
     btn.disabled = true;
     try {
-      const actionName = state.activePin === pin && state.player ? "update_player_profile" : "join_room";
       const res = await apiPost({
-        action: actionName,
+        action: "student_quick_join",
         pin,
-        sessionToken: state.student.sessionToken,
-        name: state.student.name,
-        classCode: state.student.classCode,
-        characterId: state.student.characterId
+        sessionToken: state.student.sessionToken || undefined,
+        clientKey: state.clientKey,
+        name: cleanName,
+        classCode: cleanClass,
+        absentNumber: cleanAbsent,
+        characterId: serializedAvatar,
+        allowProfileUpdate: true
       });
       state.activePin = pin;
+      state.student.sessionToken = res.sessionToken;
+      state.student.playerId = res.player.playerId;
+      saveStudentLocal();
       saveReceipt(pin, res.receiptToken);
       applyIncomingStudentSync(res, true);
     } catch (err) {
-      showToast(err.message || "Gagal bergabung ke ruang tunggu.");
+      errEl.textContent = err.message || "Gagal masuk ke ruang tunggu.";
+      errEl.hidden = false;
     } finally {
       btn.disabled = false;
     }
@@ -574,7 +648,7 @@
     const video = $("qrVideoPreview");
     const msg = $("qrScanStatusMsg");
     if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
-      msg.textContent = "Kamera tidak didukung di browser ini. Gunakan tombol Pilih Gambar QR atau tempel link di bawah.";
+      msg.textContent = "Kamera tidak didukung di browser ini. Pilih gambar QR atau tempel link di bawah.";
       return;
     }
     try {
@@ -596,8 +670,7 @@
           try {
             const codes = await detector.detect(video);
             if (codes && codes.length > 0 && codes[0].rawValue) {
-              const raw = codes[0].rawValue;
-              const pin = extractPinFromInput(raw);
+              const pin = extractPinFromInput(codes[0].rawValue);
               if (pin) {
                 closeModal("modalQrScanner");
                 $("inputJoinPin").value = pin;
@@ -610,10 +683,10 @@
         };
         scanTick();
       } else {
-        msg.textContent = "Browser ini tidak memiliki pemindai QR bawaan. Gunakan Google Lens / Kamera HP langsung atau tempel link undangan di bawah.";
+        msg.textContent = "Browser ini belum mendukung pemindai QR otomatis. Gunakan kamera HP / Google Lens atau tempel tautan.";
       }
     } catch (err) {
-      msg.textContent = "Izin kamera ditolak atau tidak tersedia. Silakan tempel tautan ruang kuis di kolom bawah.";
+      msg.textContent = "Izin kamera ditolak atau tidak tersedia. Silakan tempel tautan ruang kuis di bawah.";
     }
   }
 
@@ -637,7 +710,7 @@
   async function decodeQrImageFile(file) {
     if (!file) return;
     if (typeof window.BarcodeDetector !== "function") {
-      showToast("Pemindai gambar QR tidak tersedia di browser ini. Tempel link atau ketik 6 digit kode.");
+      showToast("Pemindai gambar QR belum didukung browser ini. Ketik 6 digit kode ruang.");
       return;
     }
     try {
@@ -660,7 +733,7 @@
   }
 
   // ==========================================================================
-  // STUDENT LOBBY, LIVE SYNC & ARENA GAMEPLAY
+  // STUDENT INTERACTIVE WAITING ROOM, LIVE SYNC & FOCUSED ARENA
   // ==========================================================================
   function startStudentPolling() {
     stopStudentPolling();
@@ -696,7 +769,6 @@
 
     startStudentPolling();
 
-    // 1. Kicked
     if (state.player.status === "kicked") {
       stopStudentPolling();
       state.activePin = "";
@@ -705,7 +777,6 @@
       return;
     }
 
-    // 2. Locked by ProctorGuard / Teacher
     if (state.player.status === "locked") {
       closeModal("modalProctorWarning");
       renderStudentLockedView();
@@ -713,31 +784,25 @@
       return;
     }
 
-    // If previously locked and teacher unlocked!
     if (prevStatus === "locked" && state.player.status === "playing") {
-      showToast("Guru Pengawas telah membuka kunci layar Anda. Silakan lanjutkan dengan tertib.");
+      showToast("Guru telah membuka kunci layar Anda. Silakan lanjutkan dengan tertib.");
     }
 
-    // 3. Finished or Room Ended
     if (state.player.status === "finished" || state.room.status === "ended") {
-      state.questions = []; // Wipe questions from memory immediately!
+      state.questions = [];
       renderStudentFinishedView();
       showView("viewStudentFinished");
       return;
     }
 
-    // 4. Waiting Room Lobby
     if (state.room.status === "lobby") {
       renderStudentLobbyView();
       showView("viewStudentLobby");
       return;
     }
 
-    // 5. Room is LIVE -> Play 3-2-1 countdown once then enter Arena!
     if (state.room.status === "live") {
-      if (state.inCountdown) {
-        return;
-      }
+      if (state.inCountdown) return;
       const alreadyInArena = !$("viewStudentArena").hidden;
       if (!alreadyInArena) {
         if (state.countdownShownForPin !== state.room.pin && !isInitialJoin) {
@@ -748,10 +813,62 @@
           enterActiveQuestionArena();
         }
       } else {
-        // Keep HUD warning count fresh
         updateArenaHud();
       }
     }
+  }
+
+  function ensureStudentLobbyStage() {
+    if (state.studentLobbyStage || !window.QuizCharacters) return;
+    const stageEl = $("studentLobbyStage");
+    if (!stageEl) return;
+
+    state.studentLobbyStage = window.QuizCharacters.createWaitingRoomStage(stageEl, {
+      onFloorClick: (x, y) => {
+        if (!state.player) return;
+        state.studentLobbyStage.moveActorTo(state.player.playerId, x, y, "", "");
+        sendLobbyAction({ x, y, emote: "wave", message: "" });
+      },
+      onPeerClick: (peer, actor) => {
+        if (!state.player) return;
+        const first = String(peer.name || "Teman").split(" ")[0];
+        const msg = peer.playerId === state.player.playerId ? "Siap kuis!" : `Halo ${first}!`;
+        const targetX = Math.max(10, Math.min(90, actor.x + (actor.x > 50 ? -10 : 10)));
+        const targetY = actor.y;
+        state.studentLobbyStage.moveActorTo(state.player.playerId, targetX, targetY, msg, "wave");
+        sendLobbyAction({ x: targetX, y: targetY, emote: "wave", message: msg });
+      }
+    });
+
+    // Render reaction buttons once
+    const reactBar = $("lobbyReactionButtons");
+    if (reactBar && !reactBar.children.length) {
+      reactBar.innerHTML = window.QuizCharacters.LOBBY_REACTIONS.map(r =>
+        `<button type="button" class="chip" data-lobby-emote="${r.id}" data-lobby-msg="${escapeHtml(r.bubble)}">${escapeHtml(r.label)}</button>`
+      ).join("");
+      reactBar.querySelectorAll("[data-lobby-emote]").forEach(btn => {
+        btn.addEventListener("click", () => {
+          if (!state.player || !state.studentLobbyStage) return;
+          const emote = btn.getAttribute("data-lobby-emote");
+          const msg = btn.getAttribute("data-lobby-msg");
+          state.studentLobbyStage.triggerReaction(state.player.playerId, emote, msg);
+          playTone("tick");
+          sendLobbyAction({ emote, message: msg });
+        });
+      });
+    }
+  }
+
+  async function sendLobbyAction(payload) {
+    if (!state.activePin || !state.student.sessionToken) return;
+    try {
+      await apiPost({
+        action: "player_lobby_action",
+        pin: state.activePin,
+        sessionToken: state.student.sessionToken,
+        ...payload
+      });
+    } catch (e) {}
   }
 
   function renderStudentLobbyView() {
@@ -759,17 +876,22 @@
     const p = state.player;
     $("lobbyPinTag").textContent = "KODE: " + formatPinDisplay(r.pin);
     $("lobbyQuizHeading").textContent = r.quizTitle || "Ruang Kuis";
-    $("lobbySubjectMeta").textContent = `${r.subjectLabel || "DKV"} | Pengajar: ${r.hostName || "Guru SMK Bina Bangsa"}`;
-    $("lobbyMyAvatar").innerHTML = window.QuizCharacters.renderSVG(p.characterId, 48, false);
+    $("lobbySubjectMeta").textContent = `${r.subjectLabel || "Semua Mapel"} · Guru: ${r.hostName || "Guru Pengampu"}`;
+    $("lobbyMyAvatar").innerHTML = window.QuizCharacters.renderSVG(p.characterId, 46, true);
     $("lobbyMyName").textContent = p.name;
-    $("lobbyMyClassAndEmail").textContent = `${p.classCode} (${p.email})`;
+    $("lobbyMyClassAndAbsent").textContent = `${p.classCode} · No. Absen ${p.absentNumber || "-"}`;
 
     const peers = Array.isArray(r.peers) ? r.peers : [];
     $("lobbyPeerCount").textContent = String(peers.length);
-    const grid = $("studentLobbyPeersGrid");
 
+    ensureStudentLobbyStage();
+    if (state.studentLobbyStage) {
+      state.studentLobbyStage.syncPeers(peers, p.playerId);
+    }
+
+    const grid = $("studentLobbyPeersGrid");
     if (peers.length === 0) {
-      grid.innerHTML = `<div class="empty-box" style="grid-column:1/-1;"><p style="margin:0;">Menunggu daftar peserta ruang tunggu...</p></div>`;
+      grid.innerHTML = `<div class="empty-box" style="grid-column:1/-1;"><p>Menunggu peserta bergabung...</p></div>`;
       return;
     }
 
@@ -778,10 +900,10 @@
         const isMe = peer.playerId === p.playerId;
         return (
           `<div class="peer-card ${isMe ? "is-me" : ""}">` +
-          window.QuizCharacters.renderSVG(peer.characterId, 44, true) +
+          window.QuizCharacters.renderSVG(peer.characterId, 42, true) +
           `<div class="peer-meta">` +
           `<div class="peer-name">${escapeHtml(peer.name)}${isMe ? " (Kamu)" : ""}</div>` +
-          `<div class="peer-class">${escapeHtml(peer.classCode)}</div>` +
+          `<div class="peer-class">${escapeHtml(peer.classCode)} · Absen ${escapeHtml(peer.absentNumber || "-")}</div>` +
           `</div>` +
           `</div>`
         );
@@ -815,7 +937,7 @@
         overlay.hidden = true;
         enterActiveQuestionArena();
       }
-    }, 850);
+    }, 820);
   }
 
   async function enterActiveQuestionArena() {
@@ -829,7 +951,6 @@
       playerId: state.player.playerId,
       requireFullscreen: !(state.room && state.room.settings && state.room.settings.requireFullscreen === false),
       onCurtainChange: (concealed, headline) => {
-        document.body.classList.toggle("proctor-curtain-on", concealed);
         const veil = $("proctorPrivacyVeil");
         if (veil) veil.hidden = !concealed;
         if (headline) $("proctorVeilReason").textContent = headline;
@@ -871,12 +992,17 @@
         playTone("warn");
         const w = state.player.warningCount;
         const maxW = state.player.maxWarnings;
+        const autoLock = !(state.room && state.room.settings && state.room.settings.autoLockOnCheat === false);
         const rem = Math.max(0, maxW - w);
-        $("proctorWarnCounterTag").textContent = `PERINGATAN PENGAWAS ${w} / ${maxW}`;
+        $("proctorWarnCounterTag").textContent = autoLock
+          ? `PERINGATAN PENGAWAS ${w} / ${maxW}`
+          : `TERCATAT KE GURU (${w}x)`;
         $("proctorWarnReasonText").textContent = `Terdeteksi: ${incident.label}`;
-        $("proctorWarnRemainingText").textContent = rem > 0
-          ? `Tersisa ${rem} kesempatan peringatan lagi sebelum layar ujian dikunci otomatis.`
-          : `Ini adalah peringatan terakhir! Pelanggaran berikutnya akan langsung mengunci layar ujian Anda.`;
+        $("proctorWarnRemainingText").textContent = !autoLock
+          ? "Kejadian ini langsung dikirim ke tabel pantauan Guru."
+          : (rem > 0
+              ? `Tersisa ${rem} peringatan lagi sebelum layar ujian terkunci otomatis.`
+              : "Ini peringatan terakhir. Pelanggaran berikutnya otomatis mengunci layar ujian Anda.");
         openModal("modalProctorWarning");
       }
     } catch (e) {}
@@ -884,33 +1010,38 @@
 
   function updateArenaHud() {
     if (!state.player || !state.room) return;
-    $("arenaAvatarMini").innerHTML = window.QuizCharacters.renderSVG(state.player.characterId, 40, true);
+    $("arenaAvatarMini").innerHTML = window.QuizCharacters.renderSVG(state.player.characterId, 36, true);
     $("arenaPlayerName").textContent = state.player.name;
-    $("arenaPlayerClass").textContent = state.player.classCode;
+    $("arenaPlayerMeta").textContent = `${state.player.classCode} · Absen ${state.player.absentNumber || "-"}`;
 
     const w = Number(state.player.warningCount || 0);
     const maxW = Number(state.player.maxWarnings ?? 2);
     const pTag = $("arenaProctorTag");
-    pTag.textContent = `Pengawas: ${w}/${maxW} Peringatan`;
+    pTag.textContent = w === 0 ? `Aman 0/${maxW}` : `Peringatan ${w}/${maxW}`;
     pTag.className = w === 0 ? "tag tag-success" : (w >= maxW ? "tag tag-danger" : "tag tag-warning");
   }
 
-  function getShapeIconSvg(idx) {
-    switch (idx % 4) {
-      case 0: // Triangle
-        return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="12,3 22,20 2,20"/></svg>`;
-      case 1: // Diamond
-        return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><polygon points="12,2 22,12 12,22 2,12"/></svg>`;
-      case 2: // Circle
-        return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="12" cy="12" r="9"/></svg>`;
-      default: // Square
-        return `<svg width="20" height="20" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/></svg>`;
+  function stopQuestionTimer() {
+    if (state.questionTimerId) {
+      clearInterval(state.questionTimerId);
+      state.questionTimerId = null;
+    }
+  }
+
+  function stopIntermissionTimer() {
+    if (state.intermissionTimerId) {
+      clearInterval(state.intermissionTimerId);
+      state.intermissionTimerId = null;
     }
   }
 
   function renderNextUnansweredQuestion() {
     stopQuestionTimer();
+    stopIntermissionTimer();
     updateArenaHud();
+
+    $("arenaIntermissionCard").hidden = true;
+    $("arenaStageContent").hidden = false;
 
     const answeredSet = new Set((state.player && state.player.answeredIds) || []);
     const nextQ = (state.questions || []).find(q => !answeredSet.has(q.id));
@@ -925,13 +1056,15 @@
     state.submittingAnswer = false;
 
     const qNum = answeredSet.size + 1;
-    const totalQ = state.questions.length;
+    const totalQ = state.questions.length || 1;
     $("arenaProgressTag").textContent = `Soal ${qNum} / ${totalQ}`;
+    $("arenaQuestionNumPill").textContent = `Soal ${qNum}`;
+    $("arenaProgressFill").style.width = Math.round(((qNum - 1) / totalQ) * 100) + "%";
 
     const typeLabels = {
       mcq: "Pilihan Ganda",
       multi: "Pilihan Kompleks (Pilih Lebih dari Satu)",
-      tf: "Benar atau Salah",
+      tf: "Benar / Salah",
       short: "Isian Singkat"
     };
     $("arenaQuestionTypeTag").textContent = typeLabels[nextQ.type] || "Pilihan Ganda";
@@ -970,23 +1103,23 @@
       optGrid.hidden = false;
       multiBar.hidden = nextQ.type !== "multi";
 
-      const classes = ["buzzer-a", "buzzer-b", "buzzer-c", "buzzer-d"];
       const letters = ["A", "B", "C", "D", "E"];
       optGrid.innerHTML = (nextQ.options || [])
         .map((optText, idx) => {
-          const cls = classes[idx % classes.length];
-          const roleAttr = nextQ.type === "multi" ? `role="checkbox" aria-checked="false"` : "";
+          const roleAttr = nextQ.type === "multi" ? `role="checkbox"` : `role="radio"`;
           return (
-            `<button type="button" class="buzzer-btn ${cls}" data-opt-idx="${idx}" ${roleAttr}>` +
-            `<span class="buzzer-shape">${getShapeIconSvg(idx)}</span>` +
-            `<span><strong class="mono">${letters[idx] || idx + 1}.</strong> ${escapeHtml(optText)}</span>` +
+            `<button type="button" class="option" data-opt-idx="${idx}" ${roleAttr} aria-checked="false">` +
+            `<span class="letter">${letters[idx] || idx + 1}</span>` +
+            `<span>${escapeHtml(optText)}</span>` +
+            `<span class="pick" aria-hidden="true"><svg class="ico"><use href="#i-Check"></use></svg></span>` +
             `</button>`
           );
         })
         .join("");
 
-      optGrid.querySelectorAll(".buzzer-btn").forEach(btn => {
+      optGrid.querySelectorAll(".option").forEach(btn => {
         btn.addEventListener("click", () => {
+          if (state.submittingAnswer) return;
           const idx = Number(btn.getAttribute("data-opt-idx"));
           if (nextQ.type === "multi") {
             if (state.multiSelection.has(idx)) {
@@ -997,37 +1130,78 @@
               btn.setAttribute("aria-checked", "true");
             }
           } else {
+            btn.setAttribute("aria-checked", "true");
+            btn.classList.add("is-selected");
             submitCurrentAnswer(idx, false);
           }
         });
       });
     }
 
-    // Start millisecond question countdown
     const sec = Math.max(5, Number(nextQ.timeLimitSec) || 30);
     state.questionStartedAt = Date.now();
     state.questionDeadlineAt = state.questionStartedAt + sec * 1000;
     $("arenaTimerBadge").textContent = sec + "d";
-    $("arenaTimerFill").style.width = "100%";
+    $("arenaTimerBox").classList.remove("urgent");
 
     state.questionTimerId = setInterval(() => {
       const remMs = Math.max(0, state.questionDeadlineAt - Date.now());
       const remSec = Math.ceil(remMs / 1000);
-      const pct = Math.max(0, Math.min(100, (remMs / (sec * 1000)) * 100));
       $("arenaTimerBadge").textContent = remSec + "d";
-      $("arenaTimerFill").style.width = pct.toFixed(1) + "%";
+      $("arenaTimerBox").classList.toggle("urgent", remSec <= 5);
       if (remMs <= 0) {
         stopQuestionTimer();
         submitCurrentAnswer(nextQ.type === "multi" ? Array.from(state.multiSelection) : "", true);
       }
-    }, 120);
+    }, 150);
   }
 
-  function stopQuestionTimer() {
-    if (state.questionTimerId) {
-      clearInterval(state.questionTimerId);
-      state.questionTimerId = null;
+  function showInterQuestionPause(info, onDone) {
+    stopIntermissionTimer();
+    const delaySec = Math.max(1, Math.min(6, Number(state.room?.settings?.interQuestionDelaySec ?? 3) || 3));
+    const totalMs = delaySec * 1000;
+    const startAt = Date.now();
+
+    $("arenaStageContent").hidden = true;
+    $("arenaIntermissionCard").hidden = false;
+
+    const iconEl = $("intermissionIcon");
+    iconEl.className = "intermission-icon";
+    if (info.mode === "correct") {
+      iconEl.classList.add("is-correct");
+      iconEl.innerHTML = `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
+    } else if (info.mode === "wrong") {
+      iconEl.classList.add("is-wrong");
+      iconEl.innerHTML = `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"></line><line x1="6" y1="6" x2="18" y2="18"></line></svg>`;
+    } else {
+      iconEl.innerHTML = `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
     }
+
+    $("intermissionTitle").textContent = info.title;
+    $("intermissionSub").textContent = info.subtitle;
+    $("intermissionFill").style.width = "100%";
+
+    const answered = Number(state.player?.answeredCount || 0);
+    const totalQ = state.questions.length || 1;
+    $("arenaProgressFill").style.width = Math.round((answered / totalQ) * 100) + "%";
+
+    const updateTick = () => {
+      const elapsed = Date.now() - startAt;
+      const remMs = Math.max(0, totalMs - elapsed);
+      const remSec = Math.ceil(remMs / 1000);
+      $("intermissionFill").style.width = ((remMs / totalMs) * 100).toFixed(1) + "%";
+      $("intermissionCountdownText").textContent = info.isLast
+        ? `Menyimpan hasil akhir dalam ${remSec} detik...`
+        : `Soal berikutnya dalam ${remSec} detik...`;
+
+      if (remMs <= 0) {
+        stopIntermissionTimer();
+        if (typeof onDone === "function") onDone();
+      }
+    };
+
+    updateTick();
+    state.intermissionTimerId = setInterval(updateTick, 80);
   }
 
   async function submitCurrentAnswer(answerPayload, timedOut) {
@@ -1046,7 +1220,6 @@
     const q = state.currentQuestion;
     const responseMs = Math.max(250, Date.now() - state.questionStartedAt);
 
-    // Disable option buttons while locking
     $("arenaOptionsGrid").querySelectorAll("button").forEach(b => (b.disabled = true));
     $("btnSubmitMultiChoice").disabled = true;
     $("btnSubmitShortAnswer").disabled = true;
@@ -1071,32 +1244,57 @@
 
       saveReceipt(state.activePin, res.receiptToken);
       state.player = res.player;
-      playTone("lock");
-
-      if (timedOut) {
-        showToast("Waktu soal habis, lanjut ke soal berikutnya.");
-      } else if (res.feedback && res.feedback.mode === "arena_points") {
-        showToast(res.feedback.isCorrect ? `+${res.feedback.pointsEarned} Poin!` : "Jawaban terkunci.");
-      } else {
-        showToast("Jawaban berhasil dikunci.");
-      }
 
       $("btnSubmitMultiChoice").disabled = false;
       $("btnSubmitShortAnswer").disabled = false;
 
-      if (state.player.status === "finished") {
-        state.questions = [];
-        renderStudentFinishedView();
-        showView("viewStudentFinished");
+      const isLast = state.player.status === "finished";
+      let pauseInfo = {
+        mode: "locked",
+        title: timedOut ? "Waktu Soal Habis" : "Jawaban Tersimpan",
+        subtitle: `${state.player.answeredCount} dari ${state.player.totalQuestions} soal telah dikerjakan.`,
+        isLast
+      };
+
+      if (res.feedback && res.feedback.mode === "arena_points") {
+        if (res.feedback.isCorrect) {
+          playTone("correct");
+          pauseInfo = {
+            mode: "correct",
+            title: `Jawaban Benar! +${res.feedback.pointsEarned} Poin`,
+            subtitle: res.feedback.streak > 1
+              ? `Beruntun ${res.feedback.streak} jawaban benar berturut-turut!`
+              : "Pertahankan fokus untuk soal selanjutnya.",
+            isLast
+          };
+        } else {
+          playTone("wrong");
+          pauseInfo = {
+            mode: "wrong",
+            title: timedOut ? "Waktu Habis" : "Belum Tepat",
+            subtitle: "Tetap semangat, bersiap untuk soal selanjutnya.",
+            isLast
+          };
+        }
       } else {
-        setTimeout(() => renderNextUnansweredQuestion(), 320);
+        playTone("lock");
       }
+
+      showInterQuestionPause(pauseInfo, () => {
+        if (isLast) {
+          state.questions = [];
+          renderStudentFinishedView();
+          showView("viewStudentFinished");
+        } else {
+          renderNextUnansweredQuestion();
+        }
+      });
     } catch (err) {
       state.submittingAnswer = false;
       $("arenaOptionsGrid").querySelectorAll("button").forEach(b => (b.disabled = false));
       $("btnSubmitMultiChoice").disabled = false;
       $("btnSubmitShortAnswer").disabled = false;
-      showToast(err.message || "Gagal mengirim jawaban. Mencoba ulang...");
+      showToast(err.message || "Gagal mengirim jawaban. Coba klik kembali.");
     }
   }
 
@@ -1119,8 +1317,8 @@
   function renderStudentLockedView() {
     const p = state.player || {};
     $("lockedReasonText").textContent =
-      p.lockReason || "Sistem mendeteksi pelanggaran keluar layar melebihi batas maksimal 2 kali peringatan.";
-    $("lockedStudentMeta").textContent = `${p.name || state.student.name} | ${p.classCode || state.student.classCode} | ${p.email || state.student.email} | Total Pelanggaran: ${p.warningCount || 3}x`;
+      p.lockReason || "Sistem mendeteksi pelanggaran keluar layar melebihi batas peringatan.";
+    $("lockedStudentMeta").textContent = `${p.name || state.student.name} · ${p.classCode || state.student.classCode} · No. Absen ${p.absentNumber || state.student.absentNumber} · Pelanggaran: ${p.warningCount || 1}x`;
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(() => {});
     }
@@ -1131,39 +1329,45 @@
     if (document.fullscreenElement && document.exitFullscreen) {
       document.exitFullscreen().catch(() => {});
     }
-    $("finishedAvatarBox").innerHTML = window.QuizCharacters.renderSVG(p.characterId || state.student.characterId, 84, false);
-    $("finishedReceiptBadge").textContent = "KODE BUKTI: " + (p.receiptCode || "TERSIMPAN");
-    $("finishedStudentInfo").textContent = `${p.name || state.student.name} (${p.classCode || state.student.classCode}) | ${p.email || state.student.email}`;
+    $("finishedAvatarBox").innerHTML = window.QuizCharacters.renderSVG(p.characterId || state.student.avatar, 54, true);
+    $("finishedReceiptBadge").textContent = "BUKTI: " + (p.receiptCode || "TERSIMPAN");
+    $("finishedStudentInfo").textContent = `${p.name || state.student.name} · ${p.classCode || state.student.classCode} · No. Absen ${p.absentNumber || state.student.absentNumber}`;
     $("finishedAnsweredStat").textContent = `${p.answeredCount || 0} / ${p.totalQuestions || 0}`;
-    $("finishedWarningStat").textContent = `${p.warningCount || 0} Peringatan`;
+    $("finishedWarningStat").textContent = `${p.warningCount || 0} Pelanggaran`;
 
-    const scoreCard = $("finishedScoreCard");
     if (typeof p.academicScore === "number") {
-      scoreCard.hidden = false;
-      $("finishedScoreValue").textContent = String(p.academicScore);
+      $("finishedScoreRing").style.setProperty("--pct", Math.max(5, Math.min(100, p.academicScore)) + "%");
+      $("finishedRingMain").textContent = String(p.academicScore);
+      $("finishedRingSub").textContent = "dari 100";
     } else {
-      scoreCard.hidden = true;
+      $("finishedScoreRing").style.setProperty("--pct", "100%");
+      $("finishedRingMain").textContent = "OK";
+      $("finishedRingSub").textContent = "tersimpan";
     }
   }
 
   // ==========================================================================
-  // TEACHER STUDIO AUTH, QUIZ BANK & QUESTION BUILDER
+  // MULTI-TEACHER AUTH, BANK SOAL, MANUAL BUILDER & WORD (.DOCX) IMPORT/EXPORT
   // ==========================================================================
-  function checkExistingPortalTeacherSession() {
+  function switchAuthTab(mode) {
+    const map = {
+      login: ["authTabLogin", "formTeacherLogin"],
+      register: ["authTabRegister", "formTeacherRegister"],
+      admin: ["authTabAdmin", "formTeacherAdminPin"]
+    };
+    Object.keys(map).forEach(k => {
+      const [btnId, formId] = map[k];
+      $(btnId).setAttribute("aria-selected", k === mode ? "true" : "false");
+      $(formId).hidden = k !== mode;
+    });
+  }
+
+  function loadSavedTeacherSession() {
     try {
       const saved = JSON.parse(localStorage.getItem(LS_TEACHER) || "null");
       if (saved && saved.token) {
-        state.teacher.token = saved.token;
-        state.teacher.name = saved.name || "Adrian Muthi, S.Kom";
+        state.teacher = { ...state.teacher, ...saved };
         return true;
-      }
-      const nexusSess = JSON.parse(localStorage.getItem("BB_NEXUS_SESSION_V1") || "null");
-      if (nexusSess && nexusSess.role === "teacher") {
-        state.teacher.name = nexusSess.name || "Adrian Muthi, S.Kom";
-        return "auto_pin";
-      }
-      if (localStorage.getItem("dkv_absensi_v2_auth") === "true") {
-        return "auto_pin";
       }
     } catch (e) {}
     return false;
@@ -1171,51 +1375,109 @@
 
   async function openTeacherStudioView() {
     showView("viewTeacherStudio");
-    const status = checkExistingPortalTeacherSession();
-    if (status === "auto_pin" && !state.teacher.token) {
-      try {
-        const res = await apiPost({
-          action: "teacher_login",
-          pin: "201023",
-          teacherName: state.teacher.name
-        });
-        state.teacher.token = res.teacherToken;
-        localStorage.setItem(LS_TEACHER, JSON.stringify({ token: res.teacherToken, name: state.teacher.name }));
-      } catch (e) {}
-    }
+    loadSavedTeacherSession();
 
     if (!state.teacher.token) {
-      $("teacherPinGateCard").hidden = false;
+      $("teacherAuthGate").hidden = false;
       $("teacherWorkspace").hidden = true;
       return;
     }
 
-    $("teacherPinGateCard").hidden = true;
+    $("teacherAuthGate").hidden = true;
     $("teacherWorkspace").hidden = false;
-    $("teacherWelcomeSub").textContent = `Pengajar Aktif: ${state.teacher.name} | Kunci jawaban dienkripsi AES-256 di server`;
+    $("teacherWelcomeSub").textContent = `Pengajar: ${state.teacher.name} (${state.teacher.subject || "Semua Mata Pelajaran"})`;
     await loadTeacherOverview();
   }
 
-  async function handleTeacherPinSubmit(e) {
+  async function handleTeacherLoginSubmit(e) {
     e.preventDefault();
-    const name = $("inputTeacherName").value.trim() || "Adrian Muthi, S.Kom";
-    const pin = $("inputTeacherPin").value.trim();
+    const username = $("loginTeacherUser").value.trim();
+    const password = $("loginTeacherPass").value.trim();
+    if (!username || !password) {
+      showToast("Isi username dan password guru Anda.");
+      return;
+    }
     try {
-      const res = await apiPost({
-        action: "teacher_login",
-        pin,
-        teacherName: name
-      });
-      state.teacher.token = res.teacherToken;
-      state.teacher.name = res.teacherName;
-      localStorage.setItem(LS_TEACHER, JSON.stringify({ token: res.teacherToken, name: res.teacherName }));
-      $("inputTeacherPin").value = "";
-      $("teacherPinGateCard").hidden = true;
-      $("teacherWorkspace").hidden = false;
+      const res = await apiPost({ action: "teacher_login", username, password });
+      applyTeacherAuthResult(res);
+      $("loginTeacherPass").value = "";
+      showToast("Selamat datang, " + res.teacherName);
       await loadTeacherOverview();
     } catch (err) {
-      showToast(err.message || "PIN Guru salah.");
+      showToast(err.message || "Gagal masuk akun guru.");
     }
+  }
+
+  async function handleTeacherRegisterSubmit(e) {
+    e.preventDefault();
+    const teacherName = $("regTeacherName").value.trim();
+    const username = $("regTeacherUser").value.trim();
+    const subject = $("regTeacherSubject").value.trim();
+    const password = $("regTeacherPass").value.trim();
+    if (!teacherName || !username || !subject || password.length < 4) {
+      showToast("Lengkapi nama guru, username, mata pelajaran, dan password minimal 4 karakter.");
+      return;
+    }
+    try {
+      const res = await apiPost({
+        action: "teacher_register",
+        teacherName,
+        username,
+        subject,
+        password
+      });
+      applyTeacherAuthResult(res);
+      $("regTeacherPass").value = "";
+      showToast("Akun guru berhasil dibuat! Selamat datang, " + res.teacherName);
+      await loadTeacherOverview();
+    } catch (err) {
+      showToast(err.message || "Gagal mendaftar akun guru.");
+    }
+  }
+
+  async function handleTeacherAdminPinSubmit(e) {
+    e.preventDefault();
+    const teacherName = $("inputTeacherName").value.trim() || "Admin Sekolah";
+    const pin = $("inputTeacherPin").value.trim();
+    if (!pin) {
+      showToast("Masukkan PIN Admin Sekolah.");
+      return;
+    }
+    try {
+      const res = await apiPost({ action: "teacher_login", pin, teacherName });
+      applyTeacherAuthResult(res);
+      $("inputTeacherPin").value = "";
+      showToast("Masuk sebagai " + res.teacherName);
+      await loadTeacherOverview();
+    } catch (err) {
+      showToast(err.message || "PIN Admin tidak sesuai.");
+    }
+  }
+
+  function applyTeacherAuthResult(res) {
+    state.teacher = {
+      token: res.teacherToken,
+      teacherId: res.teacherId || "admin_school",
+      username: res.username || "admin",
+      name: res.teacherName || "Guru",
+      subject: res.subject || "Semua Mata Pelajaran",
+      isAdmin: Boolean(res.isAdmin)
+    };
+    saveTeacherLocal();
+    $("teacherAuthGate").hidden = true;
+    $("teacherWorkspace").hidden = false;
+    $("teacherWelcomeSub").textContent = `Pengajar: ${state.teacher.name} (${state.teacher.subject})`;
+  }
+
+  function logoutTeacher() {
+    stopTeacherLivePolling();
+    state.teacher = { token: "", teacherId: "", username: "", name: "", subject: "", isAdmin: false };
+    try {
+      localStorage.removeItem(LS_TEACHER);
+    } catch (e) {}
+    $("teacherAuthGate").hidden = false;
+    $("teacherWorkspace").hidden = true;
+    showToast("Anda telah keluar dari akun guru.");
   }
 
   function switchTeacherTab(tabName) {
@@ -1242,11 +1504,12 @@
   }
 
   async function loadTeacherOverview() {
-    setGlobalBanner("Memuat bank soal dan database ruang kuis Guru...", false);
+    setGlobalBanner("Memuat bank soal dan data sesi kuis Guru...", false);
     try {
       const res = await apiPost({ action: "teacher_overview" });
       setGlobalBanner("");
       state.quizzes = Array.isArray(res.quizzes) ? res.quizzes : [];
+      state.templates = Array.isArray(res.templates) ? res.templates : [];
       state.roomsSummary = Array.isArray(res.rooms) ? res.rooms : [];
 
       if (!state.activeTeacherPin && state.roomsSummary.length > 0) {
@@ -1260,10 +1523,7 @@
       }
     } catch (err) {
       if (err.httpStatus === 401) {
-        state.teacher.token = "";
-        localStorage.removeItem(LS_TEACHER);
-        $("teacherPinGateCard").hidden = false;
-        $("teacherWorkspace").hidden = true;
+        logoutTeacher();
         setGlobalBanner("");
         return;
       }
@@ -1273,59 +1533,102 @@
 
   function renderQuizBankCards() {
     const box = $("quizBankContainer");
-    if (!box) return;
-    if (state.quizzes.length === 0) {
-      box.innerHTML = `<div class="empty-box" style="grid-column:1/-1;"><h3>Bank Soal Masih Kosong</h3><p>Tekan tombol + Buat Kuis Baru di kanan atas untuk membuat kuis pertama Anda.</p></div>`;
-      return;
+    const tplWrap = $("schoolTemplatesWrap");
+    const tplBox = $("quizTemplatesContainer");
+    const qFilter = String($("inputBankSearch")?.value || "").trim().toLowerCase();
+
+    const filtered = state.quizzes.filter(q => {
+      if (!qFilter) return true;
+      return (
+        String(q.title || "").toLowerCase().includes(qFilter) ||
+        String(q.subjectLabel || "").toLowerCase().includes(qFilter) ||
+        String(q.gradeLevel || "").toLowerCase().includes(qFilter)
+      );
+    });
+
+    $("bankCountBadge").textContent = `${filtered.length} kuis`;
+
+    if (filtered.length === 0) {
+      box.innerHTML =
+        `<div class="empty-box" style="grid-column:1/-1;">` +
+        `<h3>${state.quizzes.length === 0 ? "Bank Soal Anda Masih Kosong" : "Tidak Ada Kuis yang Cocok"}</h3>` +
+        `<p>${state.quizzes.length === 0 ? "Mulai dengan klik <strong>+ Buat Soal Manual</strong> atau <strong>Impor Naskah Word (.docx)</strong> di kanan atas." : "Coba kata kunci pencarian yang berbeda."}</p>` +
+        `</div>`;
+    } else {
+      box.innerHTML = filtered
+        .map(q => {
+          const qCount = (q.questions || []).length;
+          return (
+            `<article class="quiz-bank-card">` +
+            `<div>` +
+            `<div style="display:flex; justify-content:space-between; gap:8px; align-items:center; flex-wrap:wrap; margin-bottom:8px;">` +
+            `<span class="tag">${escapeHtml(q.subjectLabel || "Umum")}</span>` +
+            `<span class="tag mono">${qCount} Soal · KKM ${Number(q.kkm ?? 75)}</span>` +
+            `</div>` +
+            `<h3 style="font-size:18px; margin-bottom:5px;">${escapeHtml(q.title)}</h3>` +
+            `<p style="font-size:13px; color:var(--soft);">${escapeHtml(q.gradeLevel || "Semua Kelas")}${q.description ? " · " + escapeHtml(q.description) : ""}</p>` +
+            `</div>` +
+            `<div style="display:flex; gap:7px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--line);">` +
+            `<button type="button" class="btn primary compact" data-host-quiz="${escapeHtml(q.id)}" style="flex:1;">Buka Ruang Live</button>` +
+            `<button type="button" class="btn plain compact" data-edit-quiz="${escapeHtml(q.id)}">Edit</button>` +
+            `<button type="button" class="btn plain compact" data-docx-quiz="${escapeHtml(q.id)}">Word</button>` +
+            `<button type="button" class="btn plain compact" data-dup-quiz="${escapeHtml(q.id)}">Salin</button>` +
+            `<button type="button" class="btn plain compact" data-del-quiz="${escapeHtml(q.id)}">Hapus</button>` +
+            `</div>` +
+            `</article>`
+          );
+        })
+        .join("");
+
+      box.querySelectorAll("[data-host-quiz]").forEach(b => b.addEventListener("click", () => openCreateRoomModal(b.getAttribute("data-host-quiz"))));
+      box.querySelectorAll("[data-edit-quiz]").forEach(b => b.addEventListener("click", () => openQuizBuilderModal(b.getAttribute("data-edit-quiz"))));
+      box.querySelectorAll("[data-docx-quiz]").forEach(b => b.addEventListener("click", () => exportQuizFromBankToDocx(b.getAttribute("data-docx-quiz"))));
+      box.querySelectorAll("[data-dup-quiz]").forEach(b => b.addEventListener("click", () => duplicateQuiz(b.getAttribute("data-dup-quiz"), false)));
+      box.querySelectorAll("[data-del-quiz]").forEach(b => b.addEventListener("click", () => deleteQuiz(b.getAttribute("data-del-quiz"))));
     }
 
-    box.innerHTML = state.quizzes
-      .map(q => {
-        const qCount = (q.questions || []).length;
-        return (
+    // Shared school templates (can be copied to own bank or hosted directly)
+    if (state.templates.length > 0) {
+      tplWrap.hidden = false;
+      tplBox.innerHTML = state.templates
+        .map(q =>
           `<article class="quiz-bank-card">` +
           `<div>` +
-          `<div style="display:flex; justify-content:space-between; gap:8px; align-items:center; margin-bottom:8px;">` +
-          `<span class="tag">${escapeHtml(q.subjectLabel || q.subjectKey)}</span>` +
-          `<span class="tag mono">${qCount} Soal</span>` +
+          `<div style="display:flex; justify-content:space-between; gap:8px; margin-bottom:8px;">` +
+          `<span class="tag">${escapeHtml(q.subjectLabel)}</span>` +
+          `<span class="tag mono">${(q.questions || []).length} Soal</span>` +
           `</div>` +
-          `<h3 style="margin:0 0 6px; font-size:17.5px; line-height:1.35;">${escapeHtml(q.title)}</h3>` +
-          `<p style="margin:0; font-size:13px; color:var(--ink-muted);">${escapeHtml(q.description || "Siap dijalankan di ruang tunggu kelas.")}</p>` +
+          `<h3 style="font-size:17px; margin-bottom:5px;">${escapeHtml(q.title)}</h3>` +
+          `<p style="font-size:13px; color:var(--soft);">${escapeHtml(q.description || "Template siap disalin dan disesuaikan.")}</p>` +
           `</div>` +
-          `<div style="display:flex; gap:8px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--border);">` +
-          `<button type="button" class="btn btn-primary btn-sm" data-host-quiz="${escapeHtml(q.id)}" style="flex:1;">Buka Ruang Live</button>` +
-          `<button type="button" class="btn btn-sm" data-edit-quiz="${escapeHtml(q.id)}">Edit Soal</button>` +
-          `<button type="button" class="btn btn-sm" data-dup-quiz="${escapeHtml(q.id)}">Duplikat</button>` +
-          `<button type="button" class="btn btn-sm" data-del-quiz="${escapeHtml(q.id)}">Hapus</button>` +
+          `<div style="display:flex; gap:8px; flex-wrap:wrap; padding-top:10px; border-top:1px solid var(--line);">` +
+          `<button type="button" class="btn primary compact" data-host-tpl="${escapeHtml(q.id)}" style="flex:1;">Buka Ruang Live</button>` +
+          `<button type="button" class="btn plain compact" data-copy-tpl="${escapeHtml(q.id)}">Salin ke Bank Saya</button>` +
           `</div>` +
           `</article>`
-        );
-      })
-      .join("");
+        )
+        .join("");
+      tplBox.querySelectorAll("[data-host-tpl]").forEach(b => b.addEventListener("click", () => openCreateRoomModal(b.getAttribute("data-host-tpl"))));
+      tplBox.querySelectorAll("[data-copy-tpl]").forEach(b => b.addEventListener("click", () => duplicateQuiz(b.getAttribute("data-copy-tpl"), true)));
+    } else {
+      tplWrap.hidden = true;
+    }
+  }
 
-    box.querySelectorAll("[data-host-quiz]").forEach(b => {
-      b.addEventListener("click", () => openCreateRoomModal(b.getAttribute("data-host-quiz")));
-    });
-    box.querySelectorAll("[data-edit-quiz]").forEach(b => {
-      b.addEventListener("click", () => openQuizBuilderModal(b.getAttribute("data-edit-quiz")));
-    });
-    box.querySelectorAll("[data-dup-quiz]").forEach(b => {
-      b.addEventListener("click", () => duplicateQuiz(b.getAttribute("data-dup-quiz")));
-    });
-    box.querySelectorAll("[data-del-quiz]").forEach(b => {
-      b.addEventListener("click", () => deleteQuiz(b.getAttribute("data-del-quiz")));
-    });
+  function findQuizById(id) {
+    return state.quizzes.find(x => x.id === id) || state.templates.find(x => x.id === id) || null;
   }
 
   // --------------------------------------------------------------------------
-  // FULL QUESTION BUILDER & BULK IMPORTER
+  // MANUAL 1-BY-1 QUESTION BUILDER (Supports 4 or 5 Options A-E!)
   // --------------------------------------------------------------------------
-  function makeBlankQuestion(num) {
+  function makeBlankQuestion() {
     return {
       id: "q_" + Date.now().toString(36) + "_" + Math.random().toString(36).slice(2, 6),
       type: "mcq",
       prompt: "",
       codeSnippet: "",
+      mediaUrl: "",
       options: ["", "", "", ""],
       correctIndex: 0,
       correctIndices: [0],
@@ -1336,16 +1639,20 @@
     };
   }
 
-  function openQuizBuilderModal(quizId) {
+  function openQuizBuilderModal(quizId, prefilledData) {
     const existing = quizId ? state.quizzes.find(x => x.id === quizId) : null;
-    $("builderQuizId").value = existing ? existing.id : "";
-    $("builderQuizTitle").value = existing ? existing.title : "";
-    $("builderQuizSubject").value = existing ? existing.subjectKey : "editing_audio_video";
-    $("builderQuizDesc").value = existing ? existing.description || "" : "";
+    const src = prefilledData || existing;
 
-    state.builderQuestions = existing && Array.isArray(existing.questions) && existing.questions.length
-      ? JSON.parse(JSON.stringify(existing.questions))
-      : [makeBlankQuestion(1)];
+    $("builderQuizId").value = existing ? existing.id : "";
+    $("builderQuizTitle").value = src ? src.title || "" : "";
+    $("builderQuizSubject").value = src ? src.subjectLabel || "" : (state.teacher.subject !== "Semua Mata Pelajaran" ? state.teacher.subject : "");
+    $("builderQuizGrade").value = src ? src.gradeLevel || "" : "";
+    $("builderQuizDesc").value = src ? src.description || "" : "";
+    $("builderQuizKkm").value = src ? Number(src.kkm ?? 75) : 75;
+
+    state.builderQuestions = src && Array.isArray(src.questions) && src.questions.length
+      ? JSON.parse(JSON.stringify(src.questions))
+      : [makeBlankQuestion()];
 
     renderBuilderQuestions();
     openModal("modalQuizBuilder");
@@ -1386,77 +1693,86 @@
 
   function renderBuilderQuestions() {
     const wrap = $("builderQuestionsList");
+    $("builderQuestionCount").textContent = String(state.builderQuestions.length);
+    const letters = ["A", "B", "C", "D", "E"];
+
     wrap.innerHTML = state.builderQuestions
       .map((q, idx) => {
-        const letters = ["A", "B", "C", "D"];
         let answerControlsHtml = "";
 
         if (q.type === "short") {
           answerControlsHtml =
-            `<div class="field-group">` +
-            `<label class="field-label" for="bq_short_${idx}">Kunci Jawaban Teks Tepat (pisahkan dengan koma jika ada sinonim)</label>` +
-            `<input type="text" id="bq_short_${idx}" class="input" data-bq-short value="${escapeHtml((q.acceptedAnswers || []).join(", "))}" placeholder="Contoh: T, Opacity" />` +
+            `<div class="field">` +
+            `<label for="bq_short_${idx}">Kunci Jawaban Teks (pisahkan koma jika lebih dari 1 variasi)</label>` +
+            `<input type="text" id="bq_short_${idx}" data-bq-short value="${escapeHtml((q.acceptedAnswers || []).join(", "))}" placeholder="Contoh: Jakarta, DKI Jakarta" />` +
             `</div>`;
         } else if (q.type === "tf") {
           const cIdx = Number(q.correctIndex || 0);
           answerControlsHtml =
             `<div style="display:flex; gap:18px; align-items:center;">` +
-            `<label style="display:flex; align-items:center; gap:6px; font-weight:700;"><input type="radio" name="bq_correct_${idx}" value="0" ${cIdx === 0 ? "checked" : ""}/> Kunci: Benar</label>` +
-            `<label style="display:flex; align-items:center; gap:6px; font-weight:700;"><input type="radio" name="bq_correct_${idx}" value="1" ${cIdx === 1 ? "checked" : ""}/> Kunci: Salah</label>` +
+            `<label style="display:flex; align-items:center; gap:6px;"><input type="radio" name="bq_correct_${idx}" value="0" ${cIdx === 0 ? "checked" : ""}/> Kunci: Benar</label>` +
+            `<label style="display:flex; align-items:center; gap:6px;"><input type="radio" name="bq_correct_${idx}" value="1" ${cIdx === 1 ? "checked" : ""}/> Kunci: Salah</label>` +
             `</div>`;
         } else {
-          const opts = Array.isArray(q.options) && q.options.length >= 2 ? q.options : ["", "", "", ""];
+          const opts = Array.isArray(q.options) && q.options.length >= 2 ? q.options.slice(0, 5) : ["", "", "", ""];
           while (opts.length < 4) opts.push("");
-          answerControlsHtml = opts
-            .slice(0, 4)
-            .map((optVal, oIdx) => {
-              const isMulti = q.type === "multi";
-              const checked = isMulti
-                ? (q.correctIndices || []).includes(oIdx)
-                : Number(q.correctIndex || 0) === oIdx;
-              const selectorInput = isMulti
-                ? `<input type="checkbox" name="bq_multi_${idx}" value="${oIdx}" ${checked ? "checked" : ""} aria-label="Tandai opsi ${letters[oIdx]} benar" style="width:20px; height:20px;"/>`
-                : `<input type="radio" name="bq_correct_${idx}" value="${oIdx}" ${checked ? "checked" : ""} aria-label="Tandai opsi ${letters[oIdx]} benar" style="width:20px; height:20px;"/>`;
-              return (
-                `<div class="builder-opt-row">` +
-                `<span class="tag mono">${letters[oIdx]}</span>` +
-                `<input type="text" class="input" data-bq-opt="${oIdx}" value="${escapeHtml(optVal)}" placeholder="Teks pilihan ${letters[oIdx]}" aria-label="Pilihan ${letters[oIdx]} Soal ${idx + 1}" />` +
-                `<label style="display:flex; align-items:center; gap:5px; font-size:12px; font-weight:700;">${selectorInput} Kunci</label>` +
-                `</div>`
-              );
-            })
-            .join("");
+          q.options = opts;
+
+          answerControlsHtml =
+            opts
+              .map((optVal, oIdx) => {
+                const isMulti = q.type === "multi";
+                const checked = isMulti
+                  ? (q.correctIndices || []).includes(oIdx)
+                  : Number(q.correctIndex || 0) === oIdx;
+                const selectorInput = isMulti
+                  ? `<input type="checkbox" name="bq_multi_${idx}" value="${oIdx}" ${checked ? "checked" : ""} aria-label="Tandai opsi ${letters[oIdx]} benar" style="width:19px; height:19px;"/>`
+                  : `<input type="radio" name="bq_correct_${idx}" value="${oIdx}" ${checked ? "checked" : ""} aria-label="Tandai opsi ${letters[oIdx]} benar" style="width:19px; height:19px;"/>`;
+                return (
+                  `<div class="builder-opt-row">` +
+                  `<span class="letter" style="width:36px; height:36px; font-size:15px;">${letters[oIdx]}</span>` +
+                  `<input type="text" data-bq-opt="${oIdx}" value="${escapeHtml(optVal)}" placeholder="Teks pilihan ${letters[oIdx]}" aria-label="Pilihan ${letters[oIdx]} soal ${idx + 1}" style="height:44px;" />` +
+                  `<label style="display:flex; align-items:center; gap:5px; font-size:12.5px;">${selectorInput} Kunci</label>` +
+                  `</div>`
+                );
+              })
+              .join("") +
+            `<div style="display:flex; gap:8px; justify-content:flex-end;">` +
+            (opts.length < 5
+              ? `<button type="button" class="text-link" data-bq-add-opt="${idx}">+ Tambah Opsi E</button>`
+              : `<button type="button" class="text-link" data-bq-del-opt="${idx}">- Hapus Opsi E</button>`) +
+            `</div>`;
         }
 
         return (
           `<div class="builder-q-card" data-q-idx="${idx}">` +
           `<div style="display:flex; justify-content:space-between; align-items:center; gap:8px; flex-wrap:wrap;">` +
-          `<strong class="mono" style="font-size:14px;">Pertanyaan #${idx + 1}</strong>` +
-          `<div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">` +
-          `<label class="sr-only" for="bq_type_${idx}">Tipe Soal</label>` +
-          `<select id="bq_type_${idx}" class="select" data-bq-type style="width:auto; min-height:38px; padding:5px 10px; font-size:13px;">` +
-          `<option value="mcq" ${q.type === "mcq" ? "selected" : ""}>Pilihan Ganda (1 Kunci)</option>` +
-          `<option value="multi" ${q.type === "multi" ? "selected" : ""}>Pilihan Kompleks (Multi Kunci)</option>` +
+          `<strong class="mono" style="font-size:14.5px; color:var(--purple);">Soal #${idx + 1}</strong>` +
+          `<div style="display:flex; gap:7px; align-items:center; flex-wrap:wrap;">` +
+          `<label class="sr-only" for="bq_type_${idx}">Tipe Soal ${idx + 1}</label>` +
+          `<select id="bq_type_${idx}" data-bq-type style="width:auto; height:38px; padding:0 28px 0 10px; font-size:13px;">` +
+          `<option value="mcq" ${q.type === "mcq" ? "selected" : ""}>Pilihan Ganda</option>` +
+          `<option value="multi" ${q.type === "multi" ? "selected" : ""}>Pilihan Kompleks</option>` +
           `<option value="tf" ${q.type === "tf" ? "selected" : ""}>Benar / Salah</option>` +
           `<option value="short" ${q.type === "short" ? "selected" : ""}>Isian Singkat</option>` +
           `</select>` +
-          `<label class="sr-only" for="bq_time_${idx}">Durasi Detik</label>` +
-          `<select id="bq_time_${idx}" class="select" data-bq-time style="width:auto; min-height:38px; padding:5px 10px; font-size:13px;">` +
+          `<label class="sr-only" for="bq_time_${idx}">Durasi Soal ${idx + 1}</label>` +
+          `<select id="bq_time_${idx}" data-bq-time style="width:auto; height:38px; padding:0 28px 0 10px; font-size:13px;">` +
           [15, 20, 25, 30, 45, 60, 90, 120]
             .map(s => `<option value="${s}" ${Number(q.timeLimitSec || 30) === s ? "selected" : ""}>${s} detik</option>`)
             .join("") +
           `</select>` +
-          `<input type="number" class="input mono" data-bq-pts value="${Number(q.points || 1000)}" min="100" max="5000" step="100" style="width:96px; min-height:38px; padding:5px 8px; font-size:13px;" aria-label="Bobot poin soal ${idx + 1}" />` +
+          `<input type="number" class="mono" data-bq-pts value="${Number(q.points || 1000)}" min="100" max="5000" step="100" style="width:88px; height:38px; padding:0 8px; font-size:13px;" aria-label="Poin soal ${idx + 1}" />` +
           (state.builderQuestions.length > 1
-            ? `<button type="button" class="btn btn-sm" data-bq-remove="${idx}">Hapus</button>`
+            ? `<button type="button" class="btn plain compact" style="min-height:38px; padding-inline:11px;" data-bq-remove="${idx}">Hapus</button>`
             : "") +
           `</div>` +
           `</div>` +
-          `<label class="sr-only" for="bq_prompt_${idx}">Teks pertanyaan ${idx + 1}</label>` +
-          `<textarea id="bq_prompt_${idx}" class="textarea" data-bq-prompt placeholder="Tulis kalimat pertanyaan di sini..." style="min-height:68px;">${escapeHtml(q.prompt)}</textarea>` +
+          `<label class="sr-only" for="bq_prompt_${idx}">Teks pertanyaan soal ${idx + 1}</label>` +
+          `<textarea id="bq_prompt_${idx}" data-bq-prompt placeholder="Tuliskan pertanyaan soal nomor ${idx + 1}..." style="min-height:68px;">${escapeHtml(q.prompt)}</textarea>` +
           answerControlsHtml +
-          `<label class="sr-only" for="bq_exp_${idx}">Pembahasan Guru soal ${idx + 1}</label>` +
-          `<input type="text" id="bq_exp_${idx}" class="input" data-bq-exp value="${escapeHtml(q.explanation || "")}" placeholder="Catatan pembahasan (hanya terlihat oleh Guru, tidak pernah dikirim ke siswa)" style="font-size:13px;" />` +
+          `<label class="sr-only" for="bq_exp_${idx}">Pembahasan guru soal ${idx + 1}</label>` +
+          `<input type="text" id="bq_exp_${idx}" data-bq-exp value="${escapeHtml(q.explanation || "")}" placeholder="Catatan pembahasan khusus Guru (opsional)" style="height:40px; font-size:13px;" />` +
           `</div>`
         );
       })
@@ -1470,11 +1786,35 @@
       });
     });
 
+    wrap.querySelectorAll("[data-bq-add-opt]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        syncBuilderDomToState();
+        const i = Number(btn.getAttribute("data-bq-add-opt"));
+        if (state.builderQuestions[i].options.length < 5) {
+          state.builderQuestions[i].options.push("");
+          renderBuilderQuestions();
+        }
+      });
+    });
+
+    wrap.querySelectorAll("[data-bq-del-opt]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        syncBuilderDomToState();
+        const i = Number(btn.getAttribute("data-bq-del-opt"));
+        if (state.builderQuestions[i].options.length > 4) {
+          state.builderQuestions[i].options.pop();
+          if (state.builderQuestions[i].correctIndex >= state.builderQuestions[i].options.length) {
+            state.builderQuestions[i].correctIndex = 0;
+          }
+          renderBuilderQuestions();
+        }
+      });
+    });
+
     wrap.querySelectorAll("[data-bq-remove]").forEach(btn => {
       btn.addEventListener("click", () => {
         syncBuilderDomToState();
-        const rIdx = Number(btn.getAttribute("data-bq-remove"));
-        state.builderQuestions.splice(rIdx, 1);
+        state.builderQuestions.splice(Number(btn.getAttribute("data-bq-remove")), 1);
         renderBuilderQuestions();
       });
     });
@@ -1484,26 +1824,34 @@
     e.preventDefault();
     syncBuilderDomToState();
     const title = $("builderQuizTitle").value.trim();
-    const subjKey = $("builderQuizSubject").value;
+    const subjectLabel = $("builderQuizSubject").value.trim();
+    const gradeLevel = $("builderQuizGrade").value.trim();
     const desc = $("builderQuizDesc").value.trim();
+    const kkm = Math.max(0, Math.min(100, Number($("builderQuizKkm").value) || 75));
 
     if (!title) {
       showToast("Judul kuis wajib diisi.");
+      $("builderQuizTitle").focus();
+      return;
+    }
+    if (!subjectLabel) {
+      showToast("Mata pelajaran wajib diisi.");
+      $("builderQuizSubject").focus();
       return;
     }
 
     for (let i = 0; i < state.builderQuestions.length; i++) {
       const q = state.builderQuestions[i];
       if (!String(q.prompt || "").trim()) {
-        showToast(`Teks pertanyaan nomor ${i + 1} belum diisi.`);
+        showToast(`Pertanyaan soal nomor ${i + 1} belum diisi.`);
         return;
       }
-      if ((q.type === "mcq" || q.type === "multi") && q.options.some(o => !String(o || "").trim())) {
-        showToast(`Lengkapi keempat pilihan jawaban A sampai D pada soal nomor ${i + 1}.`);
+      if ((q.type === "mcq" || q.type === "multi") && q.options.filter(o => String(o || "").trim()).length < 2) {
+        showToast(`Isi minimal 2 pilihan jawaban pada soal nomor ${i + 1}.`);
         return;
       }
       if (q.type === "short" && (!q.acceptedAnswers || q.acceptedAnswers.length === 0)) {
-        showToast(`Isi minimal satu kunci jawaban teks pada soal nomor ${i + 1}.`);
+        showToast(`Isi kunci jawaban teks pada soal nomor ${i + 1}.`);
         return;
       }
     }
@@ -1516,14 +1864,15 @@
         quiz: {
           id: $("builderQuizId").value || undefined,
           title,
-          subjectKey: subjKey,
-          subjectLabel: (SUBJECT_META[subjKey] && SUBJECT_META[subjKey].label) || "DKV",
+          subjectLabel,
+          gradeLevel: gradeLevel || "Semua Kelas",
+          kkm,
           description: desc,
           questions: state.builderQuestions
         }
       });
       closeModal("modalQuizBuilder");
-      showToast("Kuis beserta kunci jawaban terenkripsi berhasil disimpan.");
+      showToast("Kuis berhasil disimpan ke Bank Soal Anda.");
       await loadTeacherOverview();
     } catch (err) {
       showToast(err.message || "Gagal menyimpan kuis.");
@@ -1532,73 +1881,151 @@
     }
   }
 
+  // --------------------------------------------------------------------------
+  // WORD (.DOCX) IMPORTER & EXPORTER
+  // --------------------------------------------------------------------------
+  function openDocxImportModal() {
+    state.docxDraft = null;
+    $("docxParseResultArea").hidden = true;
+    $("inputDocxFile").value = "";
+    $("inputDocxBulkKeys").value = "";
+    openModal("modalDocxImport");
+  }
+
+  async function handleDocxFileSelected(file) {
+    if (!file || !window.QuizDocx) return;
+    try {
+      const parsed = await window.QuizDocx.parseDocxFile(file);
+      if (!parsed.questions || parsed.questions.length === 0) {
+        showToast("Tidak ditemukan soal pilihan ganda di dalam file Word tersebut.");
+        return;
+      }
+      state.docxDraft = parsed;
+      renderDocxDraftPreview();
+      $("docxParseResultArea").hidden = false;
+      showToast(`${parsed.questions.length} soal berhasil dibaca dari Word!`);
+    } catch (err) {
+      showToast(err.message || "Gagal membaca file Word (.docx).");
+    }
+  }
+
+  function renderDocxDraftPreview() {
+    const d = state.docxDraft;
+    if (!d) return;
+    const letters = ["A", "B", "C", "D", "E"];
+    const keysFound = d.questions.filter(q => q.keyDetected).length;
+    const essayNote = d.essayCount > 0 ? ` (${d.essayCount} soal esai dipisahkan)` : "";
+    $("docxSummaryBanner").innerHTML =
+      `<span><strong>${d.questions.length} soal pilihan ganda terdeteksi${essayNote}.</strong> ` +
+      `Kunci otomatis: <strong>${keysFound}/${d.questions.length}</strong>.` +
+      `${keysFound < d.questions.length ? " Anda dapat memasangkan kunci massal di bawah atau atur langsung di editor 1 per 1." : ""}</span>`;
+
+    $("docxPreviewList").innerHTML = d.questions
+      .map((q, idx) => {
+        const keyL = letters[q.correctIndex] || "A";
+        const keyTag = q.keyDetected
+          ? `<span class="tag tag-success mono">Kunci: ${keyL}</span>`
+          : `<span class="tag tag-warning mono">Default: ${keyL} (cek di editor)</span>`;
+        return (
+          `<div class="docx-preview-item">` +
+          `<div style="display:flex; justify-content:space-between; gap:8px; align-items:center; margin-bottom:4px;">` +
+          `<strong class="mono" style="color:var(--purple);">Soal #${idx + 1} (${q.options.length} opsi)</strong>` +
+          keyTag +
+          `</div>` +
+          `<div style="font-weight:650; margin-bottom:4px;">${escapeHtml(q.prompt)}</div>` +
+          `<div style="font-size:12px; color:var(--soft);">${q.options.map((o, oi) => `<strong>${letters[oi]}.</strong> ${escapeHtml(o)}`).join(" &nbsp;|&nbsp; ")}</div>` +
+          `</div>`
+        );
+      })
+      .join("");
+  }
+
+  function applyKeyMapToList(questions, keyMap) {
+    let applied = 0;
+    questions.forEach((q, idx) => {
+      const k = keyMap[idx + 1];
+      if (typeof k === "number" && k >= 0 && k < (q.options || []).length) {
+        q.correctIndex = k;
+        q.correctIndices = [k];
+        q.keyDetected = true;
+        applied++;
+      }
+    });
+    return applied;
+  }
+
+  function confirmDocxImportToBuilder() {
+    const d = state.docxDraft;
+    if (!d || !d.questions || !d.questions.length) return;
+
+    const builderIsOpen = !$("modalQuizBuilder").hidden;
+    closeModal("modalDocxImport");
+
+    if (builderIsOpen) {
+      syncBuilderDomToState();
+      const replaceBlank = state.builderQuestions.length === 1 && !state.builderQuestions[0].prompt.trim();
+      state.builderQuestions = replaceBlank ? d.questions : state.builderQuestions.concat(d.questions);
+      if (!$("builderQuizTitle").value.trim() && d.meta.title) $("builderQuizTitle").value = d.meta.title;
+      if (!$("builderQuizSubject").value.trim() && d.meta.subjectLabel) $("builderQuizSubject").value = d.meta.subjectLabel;
+      if (!$("builderQuizGrade").value.trim() && d.meta.gradeLevel) $("builderQuizGrade").value = d.meta.gradeLevel;
+      renderBuilderQuestions();
+      showToast(`${d.questions.length} soal Word dimasukkan 1 per 1 ke Editor!`);
+    } else {
+      openQuizBuilderModal("", {
+        title: d.meta.title || "Kuis dari Naskah Word",
+        subjectLabel: d.meta.subjectLabel || (state.teacher.subject !== "Semua Mata Pelajaran" ? state.teacher.subject : ""),
+        gradeLevel: d.meta.gradeLevel || "",
+        kkm: 75,
+        description: `Diimpor dari naskah Word (${d.questions.length} soal).`,
+        questions: d.questions
+      });
+      showToast(`${d.questions.length} soal Word siap diperiksa 1 per 1 lalu simpan.`);
+    }
+  }
+
+  function exportQuizFromBankToDocx(quizId) {
+    const q = findQuizById(quizId);
+    if (!q || !window.QuizDocx) return;
+    window.QuizDocx.downloadQuizDocx(q, true);
+    showToast("Naskah soal Word (.docx) berhasil diunduh.");
+  }
+
   function applyQuickTextImport() {
     const raw = $("textareaBulkQuestions").value.trim();
-    if (!raw) {
+    if (!raw || !window.QuizDocx) {
       showToast("Tempel teks soal terlebih dahulu.");
       return;
     }
     syncBuilderDomToState();
-    const blocks = raw.split(/\n\s*\n+/).map(b => b.trim()).filter(Boolean);
-    let added = 0;
-
-    blocks.forEach(block => {
-      const lines = block.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
-      if (lines.length < 3) return;
-      const prompt = lines[0].replace(/^\d+[\.\)]\s*/, "").trim();
-      const opts = ["", "", "", ""];
-      let keyIdx = 0;
-
-      lines.slice(1).forEach(line => {
-        const optM = line.match(/^([A-D])[\.\)]\s*(.+)$/i);
-        if (optM) {
-          const li = optM[1].toUpperCase().charCodeAt(0) - 65;
-          opts[li] = optM[2].trim();
-          return;
-        }
-        const keyM = line.match(/^(?:KUNCI|JAWABAN|ANSWER)\s*[:=]\s*([A-D])/i);
-        if (keyM) {
-          keyIdx = keyM[1].toUpperCase().charCodeAt(0) - 65;
-        }
-      });
-
-      if (prompt && opts.filter(Boolean).length >= 2) {
-        const q = makeBlankQuestion(state.builderQuestions.length + 1);
-        q.prompt = prompt;
-        q.options = opts.map((o, idx) => o || `Pilihan ${String.fromCharCode(65 + idx)}`);
-        q.correctIndex = keyIdx;
-        state.builderQuestions.push(q);
-        added++;
-      }
-    });
-
-    if (added === 0) {
-      showToast("Format soal tidak dikenali. Gunakan baris pertanyaan, A. B. C. D., dan KUNCI: A.");
+    const res = window.QuizDocx.parsePlainTextQuestions(raw);
+    if (!res.questions || res.questions.length === 0) {
+      showToast("Format soal belum dikenali. Gunakan baris soal, opsi A. B. C. D., dan KUNCI: A.");
       return;
     }
-    // Remove initial blank placeholder if empty
-    if (state.builderQuestions.length > added && !state.builderQuestions[0].prompt.trim()) {
-      state.builderQuestions.shift();
-    }
+    const replaceBlank = state.builderQuestions.length === 1 && !state.builderQuestions[0].prompt.trim();
+    state.builderQuestions = replaceBlank ? res.questions : state.builderQuestions.concat(res.questions);
     $("textareaBulkQuestions").value = "";
     closeModal("modalQuickImport");
     renderBuilderQuestions();
-    showToast(`${added} soal berhasil diimpor ke editor.`);
+    showToast(`${res.questions.length} soal berhasil ditambahkan 1 per 1.`);
   }
 
-  async function duplicateQuiz(quizId) {
-    const src = state.quizzes.find(x => x.id === quizId);
+  async function duplicateQuiz(quizId, fromTemplate) {
+    const src = findQuizById(quizId);
     if (!src) return;
     try {
       await apiPost({
         action: "teacher_save_quiz",
         quiz: {
-          ...src,
-          id: "quiz_" + Date.now().toString(36),
-          title: src.title + " (Salinan)"
+          title: fromTemplate ? src.title.replace(/^Template Kuis Umum:\s*/i, "") : (src.title + " (Salinan)"),
+          subjectLabel: src.subjectLabel,
+          gradeLevel: src.gradeLevel,
+          kkm: src.kkm ?? 75,
+          description: src.description,
+          questions: src.questions
         }
       });
-      showToast("Kuis berhasil diduplikat.");
+      showToast(fromTemplate ? "Template disalin ke Bank Soal Anda." : "Kuis berhasil disalin.");
       await loadTeacherOverview();
     } catch (err) {
       showToast(err.message);
@@ -1608,7 +2035,7 @@
   async function deleteQuiz(quizId) {
     const src = state.quizzes.find(x => x.id === quizId);
     if (!src) return;
-    if (!window.confirm(`Hapus kuis "${src.title}" dari Bank Soal?`)) return;
+    if (!window.confirm(`Hapus kuis "${src.title}" dari Bank Soal Anda?`)) return;
     try {
       await apiPost({ action: "teacher_delete_quiz", quizId });
       showToast("Kuis dihapus.");
@@ -1619,19 +2046,22 @@
   }
 
   // --------------------------------------------------------------------------
-  // TEACHER CREATE LIVE ROOM, PROJECTOR LOBBY & ANTI-CHEAT PROCTOR TABLE
+  // TEACHER LIVE ROOM, PROJECTOR LOBBY, ANTI-CHEAT MONITOR & RESULTS TABLE
   // --------------------------------------------------------------------------
   function openCreateRoomModal(quizId) {
-    const q = state.quizzes.find(x => x.id === quizId);
+    const q = findQuizById(quizId);
     if (!q) return;
     $("createRoomQuizId").value = q.id;
-    $("createRoomQuizSubtitle").textContent = `${q.title} (${q.questions.length} soal)`;
+    $("createRoomQuizSubtitle").textContent = `${q.title} · ${q.subjectLabel} (${(q.questions || []).length} soal)`;
     openModal("modalCreateRoom");
   }
 
   async function handleCreateRoomSubmit(e) {
     e.preventDefault();
     const quizId = $("createRoomQuizId").value;
+    const warnVal = $("selectMaxWarnings").value;
+    const isMonitorOnly = warnVal === "monitor";
+
     try {
       const res = await apiPost({
         action: "teacher_create_room",
@@ -1643,12 +2073,15 @@
           shuffleOptions: $("chkShuffleOptions").checked,
           requireFullscreen: $("chkRequireFullscreen").checked,
           showFinalScore: $("chkShowFinalScore").checked,
-          maxWarnings: Number($("selectMaxWarnings").value),
+          autoLockOnCheat: !isMonitorOnly,
+          maxWarnings: isMonitorOnly ? 99 : Number(warnVal),
+          interQuestionDelaySec: Number($("selectInterDelay").value) || 3,
           startImmediately: $("selectRoomStartMode").value === "immediate"
         }
       });
       closeModal("modalCreateRoom");
       state.activeTeacherPin = res.room.pin;
+      state.liveSubTab = "arena";
       await loadTeacherOverview();
       switchTeacherTab("live");
       showToast("Ruang Kuis " + formatPinDisplay(res.room.pin) + " siap digunakan!");
@@ -1690,8 +2123,8 @@
     const sel = $("selectActiveLiveRoom");
     sel.innerHTML = state.roomsSummary
       .map(r => {
-        const st = r.status === "lobby" ? "Ruang Tunggu" : (r.status === "live" ? "Sedang Berlangsung" : "Selesai");
-        return `<option value="${escapeHtml(r.pin)}" ${r.pin === state.activeTeacherPin ? "selected" : ""}>PIN ${formatPinDisplay(r.pin)} - ${escapeHtml(r.quizTitle)} (${st})</option>`;
+        const st = r.status === "lobby" ? "Ruang Tunggu" : (r.status === "live" ? "Berlangsung" : "Selesai");
+        return `<option value="${escapeHtml(r.pin)}" ${r.pin === state.activeTeacherPin ? "selected" : ""}>PIN ${formatPinDisplay(r.pin)} · ${escapeHtml(r.quizTitle)} (${st})</option>`;
       })
       .join("");
 
@@ -1719,69 +2152,66 @@
     const joinUrl = buildJoinLink(r.pin);
     $("hostJoinDomainLabel").textContent = joinUrl.replace(/^https?:\/\//, "").split("?")[0];
     $("hostBigPinDisplay").textContent = formatPinDisplay(r.pin);
-    $("hostQuizTitleDisplay").textContent = `${r.quizTitle} (${r.questionCount} Soal)`;
+    $("hostQuizTitleDisplay").textContent = `${r.quizTitle} · ${r.subjectLabel} (${r.questionCount} Soal)`;
 
     const stTag = $("hostRoomStatusTag");
     if (r.status === "lobby") {
       stTag.textContent = "RUANG TUNGGU TERBUKA";
-      stTag.className = "tag tag-warning";
     } else if (r.status === "live") {
       stTag.textContent = "KUIS SEDANG BERLANGSUNG";
-      stTag.className = "tag tag-success";
     } else {
       stTag.textContent = "SESI KUIS SELESAI";
-      stTag.className = "tag";
     }
 
-    $("hostRoomSecurityTag").textContent =
-      r.settings && r.settings.strictNoReveal !== false
-        ? `Mode Ketat Anti-Bocor | Maks ${r.settings.maxWarnings ?? 2}x Peringatan`
-        : `Mode Arena Poin | Maks ${r.settings.maxWarnings ?? 2}x Peringatan`;
+    const delaySec = Number(r.settings?.interQuestionDelaySec ?? 3);
+    $("hostRoomSecurityTag").textContent = `Soal Acak · Jeda ${delaySec}d · ${r.settings?.autoLockOnCheat === false ? "Pantau Kecurangan" : `Maks ${r.settings?.maxWarnings ?? 2}x Peringatan`}`;
 
-    // Render crisp vector SVG QR Code
     if (window.QuizQR) {
       $("hostQrSvgContainer").innerHTML = window.QuizQR.toSVG(joinUrl, {
-        size: 148,
+        size: 136,
         margin: 2,
         label: "Kode QR Masuk Ruang " + r.pin
       });
     }
 
-    // Primary Room Action Buttons
     const ctrlBox = $("teacherRoomPrimaryControls");
     if (r.status === "lobby") {
-      ctrlBox.innerHTML = `<button type="button" class="btn btn-success btn-lg" id="btnHostStartQuiz">Mulai Kuis Sekarang (${players.length} Peserta)</button>`;
+      ctrlBox.innerHTML = `<button type="button" class="btn btn-success big" id="btnHostStartQuiz">Mulai Kuis Sekarang (${players.length} Siswa)</button>`;
       $("btnHostStartQuiz").addEventListener("click", () => sendTeacherRoomControl("start_room"));
     } else if (r.status === "live") {
       ctrlBox.innerHTML = `<button type="button" class="btn btn-danger" id="btnHostEndQuiz">Akhiri Sesi Kuis</button>`;
       $("btnHostEndQuiz").addEventListener("click", () => {
-        if (window.confirm("Akhiri sesi kuis untuk seluruh peserta sekarang?")) {
+        if (window.confirm("Akhiri sesi kuis untuk seluruh peserta dan kunci nilai akhir sekarang?")) {
           sendTeacherRoomControl("end_room");
         }
       });
     } else {
-      ctrlBox.innerHTML = `<button type="button" class="btn" id="btnHostReopenQuiz">Buka Kembali Sesi</button>`;
+      ctrlBox.innerHTML = `<button type="button" class="btn plain" id="btnHostReopenQuiz">Buka Kembali Sesi</button>`;
       $("btnHostReopenQuiz").addEventListener("click", () => sendTeacherRoomControl("reopen_room"));
     }
 
-    const lockedCount = players.filter(p => p.status === "locked").length;
+    const violatorCount = players.filter(p => p.warningCount > 0 || p.status === "locked").length;
     $("liveCountTotal").textContent = String(players.length);
-    $("liveCountLocked").textContent = String(lockedCount);
-    $("btnLiveSubProctor").className =
-      state.liveSubTab === "proctor"
-        ? "btn btn-sm btn-primary"
-        : (lockedCount > 0 ? "btn btn-sm btn-danger" : "btn btn-sm");
-    $("btnLiveSubArena").className = state.liveSubTab === "arena" ? "btn btn-sm btn-primary" : "btn btn-sm";
-    $("btnLiveSubAnalysis").className = state.liveSubTab === "analysis" ? "btn btn-sm btn-primary" : "btn btn-sm";
+    $("liveCountViolators").textContent = String(violatorCount);
+
+    $("btnLiveSubArena").className = state.liveSubTab === "arena" ? "btn primary compact" : "btn plain compact";
+    $("btnLiveSubProctor").className = state.liveSubTab === "proctor"
+      ? "btn primary compact"
+      : (violatorCount > 0 ? "btn btn-danger compact" : "btn plain compact");
+    $("btnLiveSubResults").className = state.liveSubTab === "results" ? "btn primary compact" : "btn plain compact";
+    $("btnLiveSubAnalysis").className = state.liveSubTab === "analysis" ? "btn primary compact" : "btn plain compact";
 
     $("liveSubPanelArena").hidden = state.liveSubTab !== "arena";
     $("liveSubPanelProctor").hidden = state.liveSubTab !== "proctor";
+    $("liveSubPanelResults").hidden = state.liveSubTab !== "results";
     $("liveSubPanelAnalysis").hidden = state.liveSubTab !== "analysis";
 
     if (state.liveSubTab === "arena") {
       renderLiveArenaProjectorPanel(r, players);
     } else if (state.liveSubTab === "proctor") {
       renderLiveProctorPanel(r, players);
+    } else if (state.liveSubTab === "results") {
+      renderLiveResultsTablePanel(r, players);
     } else {
       renderLiveItemAnalysisPanel(detail.itemAnalysis || []);
     }
@@ -1789,54 +2219,74 @@
 
   function renderLiveArenaProjectorPanel(room, players) {
     const panel = $("liveSubPanelArena");
-    if (players.length === 0) {
-      panel.innerHTML =
-        `<div class="empty-box">` +
-        `<h3>Menunggu Peserta Masuk ke Ruang Tunggu</h3>` +
-        `<p>Minta siswa memindai Kode QR di atas atau membuka <strong>${escapeHtml(buildJoinLink(room.pin))}</strong> menggunakan akun Gmail mereka.</p>` +
-        `</div>`;
-      return;
-    }
 
     if (room.status === "lobby") {
-      panel.innerHTML =
-        `<h3 style="margin:0 0 12px; font-size:17px;">Peserta Siap di Ruang Tunggu (${players.length})</h3>` +
-        `<div class="peers-roster-grid">` +
-        players
-          .map(
-            p =>
-              `<div class="peer-card">` +
-              window.QuizCharacters.renderSVG(p.characterId, 48, true) +
-              `<div class="peer-meta">` +
-              `<div class="peer-name">${escapeHtml(p.name)}</div>` +
-              `<div class="peer-class">${escapeHtml(p.classCode)}</div>` +
-              `</div>` +
-              `</div>`
-          )
-          .join("") +
-        `</div>`;
+      // Preserve live animated stage across 2-second polls!
+      if (!panel.querySelector("#teacherLobbyStage")) {
+        if (state.teacherLobbyStage) {
+          state.teacherLobbyStage.destroy();
+          state.teacherLobbyStage = null;
+        }
+        panel.innerHTML =
+          `<div class="head" style="justify-content:space-between; margin-bottom:12px;">` +
+          `<h3 style="font-size:19px;">Panggung Ruang Tunggu Proyektor (<span id="teacherLobbyCount" class="mono">0</span> Siswa)</h3>` +
+          `<button type="button" class="btn plain compact" id="btnToggleTeacherLobbyMotion">Jeda Gerakan</button>` +
+          `</div>` +
+          `<div id="teacherLobbyStage" class="lobby-playground" aria-label="Panggung ruang tunggu proyektor guru"></div>` +
+          `<div id="teacherLobbyEmptyHint" style="text-align:center; padding:12px 0; color:var(--soft); font-size:13.5px;"></div>`;
+
+        state.teacherLobbyStage = window.QuizCharacters.createWaitingRoomStage($("teacherLobbyStage"), {});
+        $("btnToggleTeacherLobbyMotion").addEventListener("click", () => {
+          if (!state.teacherLobbyStage) return;
+          const next = !state.teacherLobbyStage.isPaused();
+          state.teacherLobbyStage.setPaused(next);
+          $("btnToggleTeacherLobbyMotion").textContent = next ? "Lanjutkan Gerakan" : "Jeda Gerakan";
+        });
+      }
+
+      $("teacherLobbyCount").textContent = String(players.length);
+      $("teacherLobbyEmptyHint").textContent = players.length === 0
+        ? `Menunggu siswa masuk menggunakan kode ${formatPinDisplay(room.pin)} atau memindai QR di atas...`
+        : "Karakter siswa bergerak dan saling menyapa. Tekan Mulai Kuis Sekarang di kanan atas jika seluruh siswa sudah hadir.";
+      if (state.teacherLobbyStage) {
+        state.teacherLobbyStage.syncPeers(players, null);
+      }
       return;
     }
 
-    // Live Scoreboard / Progress Arena (Projector-safe: no answer keys shown!)
+    // Room is live or ended -> destroy lobby stage cleanly & show live standings
+    if (state.teacherLobbyStage) {
+      state.teacherLobbyStage.destroy();
+      state.teacherLobbyStage = null;
+    }
+
+    if (players.length === 0) {
+      panel.innerHTML = `<div class="empty-box"><h3>Belum Ada Peserta</h3><p>Peserta yang bergabung akan tampil di papan progres ini.</p></div>`;
+      return;
+    }
+
     panel.innerHTML =
-      `<h3 style="margin:0 0 14px; font-size:17px;">Papan Klasemen &amp; Progres Pengerjaan Live</h3>` +
-      `<div class="table-scroll">` +
-      `<table class="data-table">` +
-      `<thead><tr><th>Rank</th><th>Peserta</th><th>Kelas</th><th>Progres Soal</th><th>Poin Arena</th><th>Status</th></tr></thead>` +
+      `<div class="head" style="justify-content:space-between; margin-bottom:14px;">` +
+      `<h3 style="font-size:19px;">Papan Progres &amp; Peringkat Live</h3>` +
+      `<button type="button" class="btn plain compact" id="btnJumpToResultsTable">Buka Tabel Hasil Lengkap</button>` +
+      `</div>` +
+      `<div class="table-scroll"><table class="data-table">` +
+      `<thead><tr><th>Rank</th><th>No. Absen</th><th>Peserta</th><th>Kelas</th><th>Progres</th><th>Poin</th><th>Status</th></tr></thead>` +
       `<tbody>` +
       players
         .map(p => {
           const pct = p.totalQuestions ? Math.round((p.answeredCount / p.totalQuestions) * 100) : 0;
+          const medalCls = p.rank <= 3 ? ` r${p.rank}` : "";
           const stTag = p.status === "locked"
             ? `<span class="tag tag-danger">TERKUNCI</span>`
             : (p.status === "finished" ? `<span class="tag tag-success">Selesai</span>` : `<span class="tag">Mengerjakan</span>`);
           return (
             `<tr class="${p.status === "locked" ? "row-locked" : ""}">` +
-            `<td class="mono" style="font-weight:800;">#${p.rank}</td>` +
-            `<td><div style="display:flex; align-items:center; gap:10px;">${window.QuizCharacters.renderSVG(p.characterId, 36, true)}<strong>${escapeHtml(p.name)}</strong></div></td>` +
+            `<td><span class="rank-medal${medalCls}">#${p.rank}</span></td>` +
+            `<td class="mono" style="font-weight:750;">${escapeHtml(p.absentNumber || "-")}</td>` +
+            `<td><div style="display:flex; align-items:center; gap:9px;">${window.QuizCharacters.renderSVG(p.characterId, 34, true)}<strong>${escapeHtml(p.name)}</strong></div></td>` +
             `<td>${escapeHtml(p.classCode)}</td>` +
-            `<td class="mono">${p.answeredCount} / ${p.totalQuestions} (${pct}%)</td>` +
+            `<td class="mono">${p.answeredCount}/${p.totalQuestions} (${pct}%)</td>` +
             `<td class="mono" style="font-weight:800;">${p.totalPoints}</td>` +
             `<td>${stTag}</td>` +
             `</tr>`
@@ -1844,16 +2294,20 @@
         })
         .join("") +
       `</tbody></table></div>`;
+
+    $("btnJumpToResultsTable")?.addEventListener("click", () => {
+      state.liveSubTab = "results";
+      renderActiveTeacherRoomDetail();
+    });
   }
 
   function renderLiveProctorPanel(room, players) {
     const panel = $("liveSubPanelProctor");
     if (players.length === 0) {
-      panel.innerHTML = `<div class="empty-box"><h3>Belum Ada Peserta</h3><p>Tabel pengawas anti-curang akan aktif begitu peserta bergabung ke ruangan.</p></div>`;
+      panel.innerHTML = `<div class="empty-box"><h3>Belum Ada Peserta Terpantau</h3><p>Begitu siswa masuk dan mulai mengerjakan, setiap upaya pindah tab, keluar Chrome, atau memperkecil layar akan tampil real-time di sini.</p></div>`;
       return;
     }
 
-    // Sort locked & warned students to the top so Teacher sees incidents immediately
     const sorted = players.slice().sort((a, b) => {
       const aLock = a.status === "locked" ? 1 : 0;
       const bLock = b.status === "locked" ? 1 : 0;
@@ -1861,51 +2315,68 @@
       return b.warningCount - a.warningCount;
     });
 
+    const lockedCount = players.filter(p => p.status === "locked").length;
+    const warnedCount = players.filter(p => p.warningCount > 0).length;
+    const cleanCount = players.length - warnedCount;
+
+    // Recent live incident feed
+    const recentIncidents = [];
+    players.forEach(p => {
+      (p.violations || []).forEach(v => {
+        recentIncidents.push({ name: p.name, classCode: p.classCode, absentNumber: p.absentNumber, ...v });
+      });
+    });
+    recentIncidents.sort((a, b) => String(b.at || "").localeCompare(String(a.at || "")));
+
+    const feedHtml = recentIncidents.length > 0
+      ? `<div class="state-banner state-banner-error" style="margin-bottom:14px;">` +
+        `<span><strong>Deteksi Kecurangan Terbaru:</strong> ${escapeHtml(recentIncidents[0].name)} (${escapeHtml(recentIncidents[0].classCode)}, Absen ${escapeHtml(recentIncidents[0].absentNumber)}) · ${escapeHtml(recentIncidents[0].label)} pukul ${escapeHtml(String(recentIncidents[0].at || "").slice(11, 19))}</span>` +
+        `</div>`
+      : `<div class="state-banner" style="margin-bottom:14px;"><span>Seluruh peserta sedang dalam status jujur. Belum ada pelanggaran layar terdeteksi.</span></div>`;
+
     panel.innerHTML =
-      `<div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:10px; margin-bottom:12px;">` +
-      `<h3 style="margin:0; font-size:17px;">Pengawasan Layar &amp; Kontrol Buka Kunci Siswa</h3>` +
-      `<span style="font-size:12.5px; color:var(--ink-muted);">Klik Buka Kunci untuk memberi 1 kesempatan lanjutan bagi siswa yang terkunci</span>` +
+      `<div class="summary-metrics-grid">` +
+      `<div class="metric-box"><div class="metric-label">Peserta Bersih</div><div class="metric-val" style="color:var(--green);">${cleanCount}</div></div>` +
+      `<div class="metric-box"><div class="metric-label">Terdeteksi Curang</div><div class="metric-val" style="color:var(--orange);">${warnedCount}</div></div>` +
+      `<div class="metric-box"><div class="metric-label">Layar Terkunci</div><div class="metric-val" style="color:var(--red);">${lockedCount}</div></div>` +
+      `<div class="metric-box"><div class="metric-label">Total Kejadian Log</div><div class="metric-val">${recentIncidents.length}</div></div>` +
       `</div>` +
-      `<div class="table-scroll">` +
-      `<table class="data-table">` +
-      `<thead><tr><th>Peserta &amp; Gmail</th><th>Kelas</th><th>Progres</th><th>Nilai (0-100)</th><th>Status Kejujuran</th><th>Tindakan Guru</th></tr></thead>` +
+      feedHtml +
+      `<div class="table-scroll"><table class="data-table">` +
+      `<thead><tr><th>Absen</th><th>Peserta</th><th>Kelas</th><th>Progres</th><th>Status Kejujuran &amp; Jenis Kecurangan</th><th>Tindakan Guru</th></tr></thead>` +
       `<tbody>` +
       sorted
         .map(p => {
-          const lastV = p.violations && p.violations.length ? p.violations[p.violations.length - 1].label : "";
-          let honestyBadge = `<span class="tag tag-success">Aman (0/${p.maxWarnings})</span>`;
+          const lastV = p.violations && p.violations.length ? p.violations[p.violations.length - 1] : null;
+          let badge = `<span class="tag tag-success">Aman (0 pelanggaran)</span>`;
+          let rowCls = "";
           if (p.status === "locked") {
-            honestyBadge = `<span class="tag tag-danger">TERKUNCI (${p.warningCount}x Pelanggaran)</span>`;
+            badge = `<span class="tag tag-danger">TERKUNCI (${p.warningCount}x)</span>`;
+            rowCls = "row-locked";
           } else if (p.warningCount > 0) {
-            honestyBadge = `<span class="tag tag-warning">Peringatan ${p.warningCount}/${p.maxWarnings}</span>`;
+            badge = `<span class="tag tag-warning">Curang ${p.warningCount}x</span>`;
+            rowCls = "row-warned";
           }
 
           return (
-            `<tr class="${p.status === "locked" ? "row-locked" : ""}">` +
-            `<td>` +
-            `<div style="display:flex; align-items:center; gap:9px;">` +
-            window.QuizCharacters.renderSVG(p.characterId, 34, true) +
-            `<div><div style="font-weight:800;">${escapeHtml(p.name)}</div><div style="font-size:11.5px; color:var(--ink-muted);">${escapeHtml(p.email)}</div></div>` +
-            `</div>` +
-            `</td>` +
+            `<tr class="${rowCls}">` +
+            `<td class="mono" style="font-weight:750;">${escapeHtml(p.absentNumber || "-")}</td>` +
+            `<td><div style="display:flex; align-items:center; gap:9px;">${window.QuizCharacters.renderSVG(p.characterId, 34, true)}<strong>${escapeHtml(p.name)}</strong></div></td>` +
             `<td>${escapeHtml(p.classCode)}</td>` +
             `<td class="mono">${p.answeredCount}/${p.totalQuestions}</td>` +
-            `<td class="mono" style="font-weight:800;">${p.academicScore}</td>` +
-            `<td>${honestyBadge}${lastV ? `<div style="font-size:11.5px; color:var(--ink-muted); margin-top:3px; max-width:240px;">Terakhir: ${escapeHtml(lastV)}</div>` : ""}</td>` +
-            `<td>` +
-            `<div style="display:flex; gap:6px; flex-wrap:wrap;">` +
+            `<td>${badge}${lastV ? `<div style="font-size:12px; color:var(--ink); margin-top:4px; max-width:290px;"><strong>[${escapeHtml(String(lastV.at || "").slice(11, 19))}]</strong> ${escapeHtml(lastV.label)}</div>` : ""}</td>` +
+            `<td><div style="display:flex; gap:6px; flex-wrap:wrap;">` +
             (p.status === "locked"
-              ? `<button type="button" class="btn btn-success btn-sm" data-proctor-cmd="unlock_player" data-pid="${escapeHtml(p.playerId)}">Buka Kunci</button>`
+              ? `<button type="button" class="btn btn-success compact" style="min-height:36px; font-size:12.5px;" data-proctor-cmd="unlock_player" data-pid="${escapeHtml(p.playerId)}">Buka Kunci</button>`
               : (p.status !== "finished"
-                  ? `<button type="button" class="btn btn-sm" data-proctor-cmd="lock_player" data-pid="${escapeHtml(p.playerId)}">Kunci</button>`
+                  ? `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-proctor-cmd="lock_player" data-pid="${escapeHtml(p.playerId)}">Kunci</button>`
                   : "")) +
-            `<button type="button" class="btn btn-sm" data-inspect-pid="${escapeHtml(p.playerId)}">Detail Log (${p.violations.length})</button>` +
+            `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-inspect-pid="${escapeHtml(p.playerId)}">Log (${p.violations.length})</button>` +
             (p.status !== "finished"
-              ? `<button type="button" class="btn btn-sm" data-proctor-cmd="force_finish_player" data-pid="${escapeHtml(p.playerId)}">Selesaikan</button>`
+              ? `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-proctor-cmd="force_finish_player" data-pid="${escapeHtml(p.playerId)}">Selesaikan</button>`
               : "") +
-            `<button type="button" class="btn btn-sm" data-proctor-cmd="kick_player" data-pid="${escapeHtml(p.playerId)}">Keluarkan</button>` +
-            `</div>` +
-            `</td>` +
+            `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-proctor-cmd="kick_player" data-pid="${escapeHtml(p.playerId)}">Keluarkan</button>` +
+            `</div></td>` +
             `</tr>`
           );
         })
@@ -1920,7 +2391,143 @@
         sendTeacherRoomControl(cmd, pid);
       });
     });
+    panel.querySelectorAll("[data-inspect-pid]").forEach(btn => {
+      btn.addEventListener("click", () => openPlayerDetailModal(btn.getAttribute("data-inspect-pid")));
+    });
+  }
 
+  // PERFECT TEACHER RESULTS TABLE (Filterable, Sortable, Printable, Exportable)
+  function renderLiveResultsTablePanel(room, players) {
+    const panel = $("liveSubPanelResults");
+    if (players.length === 0) {
+      panel.innerHTML = `<div class="empty-box"><h3>Belum Ada Hasil Peserta</h3><p>Hasil akhir seluruh siswa akan otomatis terekam dalam tabel rapi di sini begitu siswa mengerjakan.</p></div>`;
+      return;
+    }
+
+    const kkm = Number(room.kkm ?? 75);
+    const uniqueClasses = Array.from(new Set(players.map(p => p.classCode).filter(Boolean))).sort();
+    const f = state.resultsFilter;
+
+    // Filter
+    const filtered = players.filter(p => {
+      if (f.classCode !== "ALL" && p.classCode !== f.classCode) return false;
+      if (f.honesty === "clean" && (p.warningCount > 0 || p.status === "locked")) return false;
+      if (f.honesty === "cheated" && p.warningCount === 0 && p.status !== "locked") return false;
+      if (f.honesty === "locked" && p.status !== "locked") return false;
+      if (f.search) {
+        const q = f.search.toLowerCase();
+        const hay = `${p.name} ${p.classCode} ${p.absentNumber}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    // Sort
+    filtered.sort((a, b) => {
+      if (f.sortBy === "absent") {
+        const cCmp = String(a.classCode || "").localeCompare(String(b.classCode || ""), "id");
+        if (cCmp !== 0) return cCmp;
+        return String(a.absentNumber || "").localeCompare(String(b.absentNumber || ""), "id", { numeric: true });
+      }
+      if (f.sortBy === "name") return String(a.name || "").localeCompare(String(b.name || ""), "id");
+      if (f.sortBy === "cheat") return b.warningCount - a.warningCount || b.academicScore - a.academicScore;
+      // default rank (score desc, points desc)
+      return a.rank - b.rank;
+    });
+
+    const scores = players.map(p => Number(p.academicScore || 0));
+    const avgScore = scores.length ? Math.round((scores.reduce((s, n) => s + n, 0) / scores.length) * 10) / 10 : 0;
+    const maxScore = scores.length ? Math.max(...scores) : 0;
+    const passedCount = players.filter(p => Number(p.academicScore || 0) >= kkm).length;
+    const totalViolations = players.reduce((s, p) => s + Number(p.warningCount || 0), 0);
+
+    panel.innerHTML =
+      `<div style="margin-bottom:14px;">` +
+      `<h3 style="font-size:20px; margin-bottom:2px;">Tabel Hasil Akhir Kuis: ${escapeHtml(room.quizTitle)}</h3>` +
+      `<p style="font-size:13px; color:var(--soft);">Mata Pelajaran: <strong>${escapeHtml(room.subjectLabel)}</strong> · Guru: <strong>${escapeHtml(room.hostName)}</strong> · KKM: <strong class="mono">${kkm}</strong> · PIN: <strong class="mono">${formatPinDisplay(room.pin)}</strong></p>` +
+      `</div>` +
+      `<div class="summary-metrics-grid">` +
+      `<div class="metric-box"><div class="metric-label">Total Peserta</div><div class="metric-val">${players.length}</div></div>` +
+      `<div class="metric-box"><div class="metric-label">Rata-Rata Nilai</div><div class="metric-val" style="color:var(--purple);">${avgScore}</div></div>` +
+      `<div class="metric-box"><div class="metric-label">Nilai Tertinggi</div><div class="metric-val">${maxScore}</div></div>` +
+      `<div class="metric-box"><div class="metric-label">Tuntas KKM (${kkm})</div><div class="metric-val" style="color:var(--green);">${passedCount} / ${players.length}</div></div>` +
+      `<div class="metric-box"><div class="metric-label">Total Pelanggaran</div><div class="metric-val" style="color:${totalViolations > 0 ? "var(--red)" : "var(--green)"};">${totalViolations}</div></div>` +
+      `</div>` +
+      `<div class="table-toolbar">` +
+      `<div class="table-toolbar-filters">` +
+      `<label for="resFilterSearch" class="sr-only">Cari nama atau nomor absen</label>` +
+      `<input type="search" id="resFilterSearch" value="${escapeHtml(f.search)}" placeholder="Cari nama atau absen..." />` +
+      `<label for="resFilterClass" class="sr-only">Filter kelas</label>` +
+      `<select id="resFilterClass"><option value="ALL">Semua Kelas</option>${uniqueClasses.map(c => `<option value="${escapeHtml(c)}" ${f.classCode === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}</select>` +
+      `<label for="resFilterHonesty" class="sr-only">Filter kejujuran</label>` +
+      `<select id="resFilterHonesty">` +
+      `<option value="ALL" ${f.honesty === "ALL" ? "selected" : ""}>Semua Kejujuran</option>` +
+      `<option value="clean" ${f.honesty === "clean" ? "selected" : ""}>Bersih (0 Pelanggaran)</option>` +
+      `<option value="cheated" ${f.honesty === "cheated" ? "selected" : ""}>Ada Pelanggaran</option>` +
+      `<option value="locked" ${f.honesty === "locked" ? "selected" : ""}>Terkunci</option>` +
+      `</select>` +
+      `<label for="resSortBy" class="sr-only">Urutkan tabel</label>` +
+      `<select id="resSortBy">` +
+      `<option value="rank" ${f.sortBy === "rank" ? "selected" : ""}>Urut: Ranking &amp; Nilai</option>` +
+      `<option value="absent" ${f.sortBy === "absent" ? "selected" : ""}>Urut: Kelas &amp; No. Absen</option>` +
+      `<option value="name" ${f.sortBy === "name" ? "selected" : ""}>Urut: Nama A-Z</option>` +
+      `<option value="cheat" ${f.sortBy === "cheat" ? "selected" : ""}>Urut: Pelanggaran Terbanyak</option>` +
+      `</select>` +
+      `</div>` +
+      `<span class="count mono">${filtered.length} baris</span>` +
+      `</div>` +
+      `<div class="table-scroll"><table class="data-table">` +
+      `<thead><tr>` +
+      `<th>Rank</th><th>Absen</th><th>Nama Peserta</th><th>Kelas</th><th>Benar / Salah</th><th>Nilai (0-100)</th><th>Ketuntasan</th><th>Poin</th><th>Kejujuran</th><th>Durasi</th><th>Rincian</th>` +
+      `</tr></thead><tbody>` +
+      (filtered.length === 0
+        ? `<tr><td colspan="11" style="text-align:center; padding:24px; color:var(--soft);">Tidak ada data siswa sesuai filter saat ini.</td></tr>`
+        : filtered
+            .map(p => {
+              const medalCls = p.rank <= 3 ? ` r${p.rank}` : "";
+              const passTag = p.academicScore >= kkm
+                ? `<span class="tag tag-success">Tuntas</span>`
+                : `<span class="tag tag-danger">Remedial</span>`;
+              const cheatTag = p.status === "locked"
+                ? `<span class="tag tag-danger">Terkunci (${p.warningCount}x)</span>`
+                : (p.warningCount > 0
+                    ? `<span class="tag tag-warning">${p.warningCount}x Curang</span>`
+                    : `<span class="tag tag-success">Bersih (0)</span>`);
+              return (
+                `<tr class="${p.status === "locked" ? "row-locked" : ""}">` +
+                `<td><span class="rank-medal${medalCls}">#${p.rank}</span></td>` +
+                `<td class="mono" style="font-weight:750;">${escapeHtml(p.absentNumber || "-")}</td>` +
+                `<td><div style="display:flex; align-items:center; gap:9px;">${window.QuizCharacters.renderSVG(p.characterId, 32, true)}<strong>${escapeHtml(p.name)}</strong></div></td>` +
+                `<td>${escapeHtml(p.classCode)}</td>` +
+                `<td class="mono"><span style="color:var(--green); font-weight:750;">${p.correctCount}B</span> / <span style="color:var(--red); font-weight:750;">${p.wrongCount}S</span> <span style="color:var(--soft);">(${p.answeredCount}/${p.totalQuestions})</span></td>` +
+                `<td class="mono" style="font-size:16px; font-weight:800; color:${p.academicScore >= kkm ? "var(--purple)" : "var(--red)"};">${p.academicScore}</td>` +
+                `<td>${passTag}</td>` +
+                `<td class="mono" style="font-weight:700;">${p.totalPoints}</td>` +
+                `<td>${cheatTag}</td>` +
+                `<td class="mono">${formatDurationSec(p.durationSec)}</td>` +
+                `<td><button type="button" class="btn plain compact" style="min-height:34px; font-size:12.5px;" data-inspect-pid="${escapeHtml(p.playerId)}">Detail</button></td>` +
+                `</tr>`
+              );
+            })
+            .join("")) +
+      `</tbody></table></div>`;
+
+    $("resFilterSearch").addEventListener("input", e => {
+      state.resultsFilter.search = e.target.value;
+      renderLiveResultsTablePanel(room, players);
+    });
+    $("resFilterClass").addEventListener("change", e => {
+      state.resultsFilter.classCode = e.target.value;
+      renderLiveResultsTablePanel(room, players);
+    });
+    $("resFilterHonesty").addEventListener("change", e => {
+      state.resultsFilter.honesty = e.target.value;
+      renderLiveResultsTablePanel(room, players);
+    });
+    $("resSortBy").addEventListener("change", e => {
+      state.resultsFilter.sortBy = e.target.value;
+      renderLiveResultsTablePanel(room, players);
+    });
     panel.querySelectorAll("[data-inspect-pid]").forEach(btn => {
       btn.addEventListener("click", () => openPlayerDetailModal(btn.getAttribute("data-inspect-pid")));
     });
@@ -1930,10 +2537,10 @@
     const panel = $("liveSubPanelAnalysis");
     panel.innerHTML =
       `<div class="state-banner state-banner-error" style="margin-bottom:14px;">` +
-      `<span><strong>Khusus Guru:</strong> Jangan tampilkan tab Kunci &amp; Analisis Soal ini di proyektor kelas selama masih ada siswa yang mengerjakan.</span>` +
+      `<span><strong>Khusus Guru:</strong> Hindari menampilkan tab Kunci &amp; Analisis Soal ini ke layar proyektor selama kuis masih berlangsung.</span>` +
       `</div>` +
       `<div class="table-scroll"><table class="data-table">` +
-      `<thead><tr><th>No</th><th>Pertanyaan</th><th>Kunci Jawaban</th><th>Ketepatan Kelas</th></tr></thead>` +
+      `<thead><tr><th>No</th><th>Pertanyaan</th><th>Kunci Jawaban</th><th>Ketepatan Siswa</th></tr></thead>` +
       `<tbody>` +
       items
         .map(it => {
@@ -1948,7 +2555,7 @@
           return (
             `<tr>` +
             `<td class="mono">#${it.number}</td>` +
-            `<td><div style="font-weight:700;">${escapeHtml(it.prompt)}</div>${it.explanation ? `<div style="font-size:12px; color:var(--ink-muted); margin-top:4px;">Pembahasan: ${escapeHtml(it.explanation)}</div>` : ""}</td>` +
+            `<td><div style="font-weight:700;">${escapeHtml(it.prompt)}</div>${it.explanation ? `<div style="font-size:12px; color:var(--soft); margin-top:4px;">Pembahasan: ${escapeHtml(it.explanation)}</div>` : ""}</td>` +
             `<td><span class="tag tag-success">${escapeHtml(keyLabel)}</span></td>` +
             `<td class="mono"><strong>${it.accuracyPct}%</strong> (${it.correct}/${it.attempts})</td>` +
             `</tr>`
@@ -1970,8 +2577,8 @@
       await fetchActiveTeacherRoomDetail();
       await loadTeacherOverview();
       if (command === "unlock_player") showToast("Kunci layar siswa berhasil dibuka.");
-      else if (command === "start_room") showToast("Kuis dimulai untuk seluruh peserta!");
-      else if (command === "end_room") showToast("Sesi kuis diakhiri.");
+      else if (command === "start_room") showToast("Kuis dimulai serentak untuk seluruh siswa!");
+      else if (command === "end_room") showToast("Sesi kuis selesai. Hasil tersimpan di Tabel Hasil Akhir.");
     } catch (err) {
       showToast(err.message || "Gagal mengirim perintah ruang.");
     }
@@ -1984,12 +2591,12 @@
     if (!p) return;
 
     const violationsHtml = (p.violations || []).length === 0
-      ? `<p style="font-size:13.5px; color:var(--ink-muted);">Tidak ada pelanggaran layar yang tercatat.</p>`
-      : `<ul class="rule-list" style="margin-bottom:16px;">` +
+      ? `<p style="font-size:13.5px; color:var(--soft);">Tidak ada pelanggaran layar yang tercatat.</p>`
+      : `<ul style="padding-left:20px; margin-bottom:16px; display:flex; flex-direction:column; gap:6px; font-size:13.5px;">` +
         p.violations
           .map(
             (v, idx) =>
-              `<li><strong>#${idx + 1} [${escapeHtml(String(v.at || "").slice(11, 19))}]</strong>: ${escapeHtml(v.label)}${v.awayMs ? ` (di luar fokus ${(v.awayMs / 1000).toFixed(1)} detik)` : ""}</li>`
+              `<li><strong>#${idx + 1} [${escapeHtml(String(v.at || "").slice(11, 19))}]</strong>: ${escapeHtml(v.label)}${v.awayMs ? ` (di luar layar ${(v.awayMs / 1000).toFixed(1)} detik)` : ""}</li>`
           )
           .join("") +
         `</ul>`;
@@ -1998,7 +2605,7 @@
       .map((q, idx) => {
         const ans = p.answers && p.answers[q.id];
         const statusTag = !ans
-          ? `<span class="tag">Belum Dijawab</span>`
+          ? `<span class="tag">Kosong</span>`
           : (ans.isCorrect ? `<span class="tag tag-success">Benar (+${ans.points})</span>` : `<span class="tag tag-danger">Salah (0)</span>`);
         return (
           `<tr>` +
@@ -2011,19 +2618,23 @@
       })
       .join("");
 
-    $("modalPlayerDetailTitle").textContent = `${p.name} (${p.classCode}) - Nilai: ${p.academicScore}`;
+    $("modalPlayerDetailTitle").textContent = `${p.name} (${p.classCode}, Absen ${p.absentNumber}) · Nilai: ${p.academicScore}`;
     $("modalPlayerDetailBody").innerHTML =
-      `<div style="margin-bottom:14px; font-size:13.5px;">Email: <strong>${escapeHtml(p.email)}</strong> | Poin Arena: <strong class="mono">${p.totalPoints}</strong> | Benar: <strong class="mono">${p.correctCount}/${p.totalQuestions}</strong></div>` +
-      `<h3 style="font-size:15.5px; margin:0 0 8px;">Riwayat Deteksi Anti-Curang (${p.violations.length})</h3>` +
+      `<div style="margin-bottom:14px; font-size:13.5px; display:flex; gap:12px; flex-wrap:wrap;">` +
+      `<span>Benar: <strong class="mono">${p.correctCount}/${p.totalQuestions}</strong></span>` +
+      `<span>Poin: <strong class="mono">${p.totalPoints}</strong></span>` +
+      `<span>Durasi: <strong class="mono">${formatDurationSec(p.durationSec)}</strong></span>` +
+      `</div>` +
+      `<h3 style="font-size:16px; margin-bottom:8px;">Riwayat Deteksi Kecurangan (${p.violations.length})</h3>` +
       violationsHtml +
-      `<h3 style="font-size:15.5px; margin:14px 0 8px;">Rincian Jawaban per Soal (Khusus Guru)</h3>` +
-      `<div class="table-scroll"><table class="data-table"><thead><tr><th>No</th><th>Soal</th><th>Hasil</th><th>Waktu Jawab</th></tr></thead><tbody>${questionsHtml}</tbody></table></div>`;
+      `<h3 style="font-size:16px; margin:14px 0 8px;">Rincian Jawaban per Soal</h3>` +
+      `<div class="table-scroll"><table class="data-table"><thead><tr><th>No</th><th>Pertanyaan</th><th>Hasil</th><th>Waktu</th></tr></thead><tbody>${questionsHtml}</tbody></table></div>`;
 
     openModal("modalPlayerDetail");
   }
 
   // --------------------------------------------------------------------------
-  // TAB 3: PERSISTENT HISTORY DATABASE, EXCEL EXPORT & /nilai TP SYNC
+  // TAB 3: HISTORY, EXCEL, CSV & /nilai TP EXPORTS
   // --------------------------------------------------------------------------
   function renderTeacherHistoryTable() {
     const wrap = $("historyRoomsTableWrap");
@@ -2032,14 +2643,14 @@
       wrap.innerHTML =
         `<div class="empty-box">` +
         `<h3>Belum Ada Riwayat Sesi Kuis</h3>` +
-        `<p>Setelah Anda membuka Ruang Live dari tab Bank Soal, seluruh rekap nilai siswa dan log pengawas akan tersimpan permanen di sini.</p>` +
+        `<p>Setelah Anda membuka Ruang Live dari tab Bank Soal, seluruh rekap nilai dan log kecurangan siswa akan tersimpan di sini.</p>` +
         `</div>`;
       return;
     }
 
     wrap.innerHTML =
       `<div class="table-scroll"><table class="data-table">` +
-      `<thead><tr><th>Kode PIN</th><th>Judul Kuis &amp; Mapel</th><th>Status</th><th>Peserta</th><th>Rata-Rata Nilai</th><th>Pelanggaran</th><th>Tindakan Database</th></tr></thead>` +
+      `<thead><tr><th>Kode PIN</th><th>Judul Kuis &amp; Mapel</th><th>Status</th><th>Peserta</th><th>Rata-Rata</th><th>Pelanggaran</th><th>Aksi</th></tr></thead>` +
       `<tbody>` +
       state.roomsSummary
         .map(r => {
@@ -2047,117 +2658,136 @@
           return (
             `<tr>` +
             `<td class="mono" style="font-weight:800;">${formatPinDisplay(r.pin)}</td>` +
-            `<td><div style="font-weight:800;">${escapeHtml(r.quizTitle)}</div><div style="font-size:12px; color:var(--ink-muted);">${escapeHtml(r.subjectLabel)}</div></td>` +
+            `<td><div style="font-weight:750;">${escapeHtml(r.quizTitle)}</div><div style="font-size:12px; color:var(--soft);">${escapeHtml(r.subjectLabel)} · ${escapeHtml(r.hostName)}</div></td>` +
             `<td><span class="tag">${stLabel}</span></td>` +
             `<td class="mono">${r.playerCount} siswa</td>` +
             `<td class="mono" style="font-weight:800;">${r.avgScore}</td>` +
-            `<td class="mono">${r.totalViolations} catatan</td>` +
-            `<td>` +
-            `<div style="display:flex; gap:6px; flex-wrap:wrap;">` +
-            `<button type="button" class="btn btn-sm btn-primary" data-open-hist-pin="${escapeHtml(r.pin)}">Buka Pengawas &amp; Detail</button>` +
-            `<button type="button" class="btn btn-sm" data-xlsx-hist-pin="${escapeHtml(r.pin)}">Unduh Excel (.xlsx)</button>` +
-            `<button type="button" class="btn btn-sm" data-tp-hist-pin="${escapeHtml(r.pin)}">Kirim ke /nilai TP</button>` +
-            `</div>` +
-            `</td>` +
+            `<td class="mono">${r.totalViolations}</td>` +
+            `<td><div style="display:flex; gap:6px; flex-wrap:wrap;">` +
+            `<button type="button" class="btn primary compact" style="min-height:36px; font-size:12.5px;" data-open-hist-res="${escapeHtml(r.pin)}">Tabel Hasil</button>` +
+            `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-xlsx-hist-pin="${escapeHtml(r.pin)}">Excel</button>` +
+            `<button type="button" class="btn plain compact" style="min-height:36px; font-size:12.5px;" data-csv-hist-pin="${escapeHtml(r.pin)}">CSV</button>` +
+            `</div></td>` +
             `</tr>`
           );
         })
         .join("") +
       `</tbody></table></div>`;
 
-    wrap.querySelectorAll("[data-open-hist-pin]").forEach(btn => {
+    wrap.querySelectorAll("[data-open-hist-res]").forEach(btn => {
       btn.addEventListener("click", () => {
-        state.activeTeacherPin = btn.getAttribute("data-open-hist-pin");
+        state.activeTeacherPin = btn.getAttribute("data-open-hist-res");
+        state.liveSubTab = "results";
         switchTeacherTab("live");
       });
     });
-
     wrap.querySelectorAll("[data-xlsx-hist-pin]").forEach(btn => {
-      btn.addEventListener("click", async () => {
-        const pin = btn.getAttribute("data-xlsx-hist-pin");
-        await exportRoomToExcel(pin);
-      });
+      btn.addEventListener("click", () => exportRoomToExcel(btn.getAttribute("data-xlsx-hist-pin")));
     });
+    wrap.querySelectorAll("[data-csv-hist-pin]").forEach(btn => {
+      btn.addEventListener("click", () => exportRoomToCsv(btn.getAttribute("data-csv-hist-pin")));
+    });
+  }
 
-    wrap.querySelectorAll("[data-tp-hist-pin]").forEach(btn => {
-      btn.addEventListener("click", async () => {
-        const pin = btn.getAttribute("data-tp-hist-pin");
-        await openPushToNilaiTpModal(pin);
-      });
-    });
+  async function getRoomDetailForExport(pin) {
+    if (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.pin === pin) {
+      return state.activeRoomDetail;
+    }
+    return apiPost({ action: "teacher_room_detail", pin });
   }
 
   async function exportRoomToExcel(pin) {
     if (!pin) return;
     try {
-      const detail =
-        state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.pin === pin
-          ? state.activeRoomDetail
-          : await apiPost({ action: "teacher_room_detail", pin });
-
+      const detail = await getRoomDetailForExport(pin);
       if (!window.DKVExcelExporter || typeof window.DKVExcelExporter.exportHasilQuizXlsx !== "function") {
         showToast("Modul pengekspor Excel belum termuat.");
         return;
       }
-
-      const players = (detail.players || []).map(p => ({
-        ...p,
-        characterName: window.QuizCharacters ? window.QuizCharacters.get(p.characterId).name : p.characterId
-      }));
-
       window.DKVExcelExporter.exportHasilQuizXlsx({
         pin: detail.room.pin,
         quizTitle: detail.room.quizTitle,
         subjectLabel: detail.room.subjectLabel,
+        kkm: detail.room.kkm ?? 75,
         teacherName: detail.room.hostName || state.teacher.name,
-        players,
+        players: detail.players || [],
         itemAnalysis: detail.itemAnalysis || []
       });
-      showToast("Laporan Excel Hasil Kuis (.xlsx) berhasil diunduh.");
+      showToast("File Excel (.xlsx) hasil kuis berhasil diunduh.");
     } catch (err) {
       showToast("Gagal mengekspor Excel: " + err.message);
     }
   }
 
-  let pendingTpExportDetail = null;
+  async function exportRoomToCsv(pin) {
+    if (!pin) return;
+    try {
+      const detail = await getRoomDetailForExport(pin);
+      const kkm = Number(detail.room.kkm ?? 75);
+      const csvCell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const header = ["Rank", "No Absen", "Nama Peserta", "Kelas", "Benar", "Salah", "Total Soal", "Nilai (0-100)", "Ketuntasan", "Poin", "Pelanggaran", "Status", "Durasi (detik)"];
+      const rows = (detail.players || []).map(p => [
+        p.rank,
+        p.absentNumber || "-",
+        p.name,
+        p.classCode,
+        p.correctCount,
+        p.wrongCount,
+        p.totalQuestions,
+        p.academicScore,
+        p.academicScore >= kkm ? "Tuntas" : "Remedial",
+        p.totalPoints,
+        p.warningCount,
+        p.status,
+        p.durationSec ?? ""
+      ]);
+      const csv = "\uFEFF" + [header, ...rows].map(r => r.map(csvCell).join(",")).join("\n");
+      const blob = new Blob([csv], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `Hasil_RuangKuis_${detail.room.pin}.csv`;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        URL.revokeObjectURL(url);
+        if (a.parentNode) a.parentNode.removeChild(a);
+      }, 600);
+      showToast("File CSV hasil kuis berhasil diunduh.");
+    } catch (err) {
+      showToast("Gagal mengekspor CSV: " + err.message);
+    }
+  }
 
+  let pendingTpExportDetail = null;
   async function openPushToNilaiTpModal(pin) {
     try {
-      const detail =
-        state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.pin === pin
-          ? state.activeRoomDetail
-          : await apiPost({ action: "teacher_room_detail", pin });
-      pendingTpExportDetail = detail;
-      if (detail.room && detail.room.subjectKey && SUBJECT_META[detail.room.subjectKey]) {
-        $("selectPushSubject").value = detail.room.subjectKey;
+      pendingTpExportDetail = await getRoomDetailForExport(pin);
+      if (pendingTpExportDetail.room && SUBJECT_META[pendingTpExportDetail.room.subjectKey]) {
+        $("selectPushSubject").value = pendingTpExportDetail.room.subjectKey;
       }
       openModal("modalPushNilaiTp");
     } catch (err) {
-      showToast("Gagal memuat detail nilai sesi: " + err.message);
+      showToast("Gagal memuat data nilai sesi: " + err.message);
     }
   }
 
   function normalizeStudentMatchName(name) {
-    return String(name || "")
-      .toUpperCase()
-      .replace(/[^A-Z0-9\s]/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
+    return String(name || "").toUpperCase().replace(/[^A-Z0-9\s]/g, " ").replace(/\s+/g, " ").trim();
   }
 
   async function handlePushToNilaiTpSubmit(e) {
     e.preventDefault();
     if (!pendingTpExportDetail || !window.BinaBangsaDB || typeof window.BinaBangsaDB.bootstrapDb !== "function") {
-      showToast("Database Buku Nilai TP tidak ditemukan.");
+      showToast("Database Buku Nilai TP belum tersedia.");
       return;
     }
     const subjKey = $("selectPushSubject").value;
     const slotChoice = $("selectPushTpSlot").value;
     const meta = SUBJECT_META[subjKey] || SUBJECT_META.editing_audio_video;
-    const slotId =
-      slotChoice === "PTS"
-        ? `${meta.code}_SUM_PTS`
-        : (slotChoice === "PAS" ? `${meta.code}_SUM_PAS` : `${meta.code}_${slotChoice}`);
+    const slotId = slotChoice === "PTS"
+      ? `${meta.code}_SUM_PTS`
+      : (slotChoice === "PAS" ? `${meta.code}_SUM_PAS` : `${meta.code}_${slotChoice}`);
 
     const db = window.BinaBangsaDB.bootstrapDb(window.RAW_STUDENTS || {});
     const roster = Array.isArray(db.students) ? db.students.filter(s => s.status !== "keluar") : [];
@@ -2166,20 +2796,7 @@
     (pendingTpExportDetail.players || []).forEach(p => {
       const targetName = normalizeStudentMatchName(p.name);
       if (!targetName) return;
-      const pCls = window.BinaBangsaDB.canonicalClassCode
-        ? window.BinaBangsaDB.canonicalClassCode(p.classCode)
-        : p.classCode;
-
-      const stu = roster.find(s => {
-        const sName = normalizeStudentMatchName(s.name);
-        const sCls = window.BinaBangsaDB.canonicalClassCode
-          ? window.BinaBangsaDB.canonicalClassCode(s.classCode)
-          : s.classCode;
-        if (sCls === pCls && (sName === targetName || sName.includes(targetName) || targetName.includes(sName))) {
-          return true;
-        }
-        return sName === targetName;
-      });
+      const stu = roster.find(s => normalizeStudentMatchName(s.name) === targetName || normalizeStudentMatchName(s.name).includes(targetName));
       if (stu && stu.nis) {
         window.BinaBangsaDB.setDirectGrade(db, {
           slotId,
@@ -2188,7 +2805,7 @@
           studentName: stu.name,
           classCode: stu.classCode,
           score: Number(p.academicScore || 0),
-          updatedBy: "Quiz Arena (/quiz)"
+          updatedBy: "RuangKuis"
         });
         matchedCount++;
       }
@@ -2201,7 +2818,7 @@
     }
 
     closeModal("modalPushNilaiTp");
-    showToast(`${matchedCount} nilai peserta berhasil disimpan ke Buku Nilai TP (${slotId}).`);
+    showToast(`${matchedCount} nilai cocok disimpan ke Buku Nilai TP (${slotId}).`);
   }
 
   // ==========================================================================
@@ -2219,20 +2836,18 @@
       if (savedStu && typeof savedStu === "object") {
         state.student = { ...state.student, ...savedStu };
       }
-
-      const savedCfg = JSON.parse(localStorage.getItem(LS_CONFIG) || "null");
-      if (savedCfg && typeof savedCfg === "object") {
-        state.config = { ...state.config, ...savedCfg };
-      }
     } catch (e) {}
+
+    if (window.QuizCharacters) {
+      state.student.avatar = window.QuizCharacters.normalizeConfig(state.student.avatar);
+    }
 
     applyTheme(state.theme);
     applySoundUI();
-    renderGmailAuthBar();
   }
 
   function bindEvents() {
-    // Topbar navigation
+    // Topbar
     $("btnNavStudent").addEventListener("click", () => {
       stopTeacherLivePolling();
       if (state.activePin && state.player && state.player.status === "lobby") {
@@ -2241,9 +2856,9 @@
         showView("viewStudentEntry");
       }
     });
-
     $("btnNavTeacher").addEventListener("click", () => openTeacherStudioView());
     $("btnQuickOpenTeacher").addEventListener("click", () => openTeacherStudioView());
+    $("btnOpenGuide").addEventListener("click", () => openModal("modalGuide"));
 
     $("btnToggleTheme").addEventListener("click", () => {
       applyTheme(state.theme === "dark" ? "light" : "dark");
@@ -2255,36 +2870,14 @@
         localStorage.setItem(LS_SOUND, state.soundOn ? "on" : "off");
       } catch (e) {}
       applySoundUI();
-      showToast(state.soundOn ? "Efek suara diaktifkan." : "Efek suara dibisukan.");
+      showToast(state.soundOn ? "Efek suara aktif." : "Efek suara dibisukan.");
     });
 
-    // Student Entry & Gmail Modal
+    // Student Entry & QR
     $("formJoinPin").addEventListener("submit", e => {
       e.preventDefault();
       handlePinJoinAttempt($("inputJoinPin").value);
     });
-
-    $("btnOpenGmailModal").addEventListener("click", () => {
-      $("inputGmailAddress").value = state.student.email || "";
-      openModal("modalGmailAuth");
-      tryInitGoogleGsi();
-    });
-
-    $("btnLogoutGmail").addEventListener("click", () => {
-      state.student.email = "";
-      state.student.sessionToken = "";
-      state.student.playerId = "";
-      saveStudentLocal();
-      renderGmailAuthBar();
-      showToast("Akun Gmail dilepas dari perangkat ini.");
-    });
-
-    $("formGmailLogin").addEventListener("submit", e => {
-      e.preventDefault();
-      completeStudentGmailLogin({ email: $("inputGmailAddress").value.trim() });
-    });
-
-    // QR Scanner Modal
     $("btnOpenQrScanner").addEventListener("click", () => openModal("modalQrScanner"));
     $("btnCloseQrScanner").addEventListener("click", () => closeModal("modalQrScanner"));
     $("btnStartCameraScan").addEventListener("click", () => startCameraScanner());
@@ -2294,8 +2887,7 @@
     });
     $("formPasteJoinLink").addEventListener("submit", e => {
       e.preventDefault();
-      const val = $("inputPasteJoinLink").value.trim();
-      const pin = extractPinFromInput(val);
+      const pin = extractPinFromInput($("inputPasteJoinLink").value);
       if (!pin) {
         showToast("Tidak ditemukan kode ruang 6 digit pada tautan tersebut.");
         return;
@@ -2305,10 +2897,24 @@
       handlePinJoinAttempt(pin);
     });
 
-    // Student Profile & Lobby
-    $("selectStudentClass").addEventListener("change", e => populateRosterDatalist(e.target.value));
+    // Student Profile & SMA/SMK Avatar Studio
+    $("inputStudentName").addEventListener("input", updateProfileLivePreview);
+    $("inputStudentClass").addEventListener("input", e => {
+      populateRosterDatalist(e.target.value);
+      updateProfileLivePreview();
+    });
+    $("inputStudentAbsent").addEventListener("input", updateProfileLivePreview);
+    $("btnRandomizeAvatar").addEventListener("click", () => {
+      state.student.avatar = window.QuizCharacters.randomConfig();
+      saveStudentLocal();
+      renderAvatarCustomizerControls();
+      updateProfileLivePreview();
+      playTone("tick");
+    });
     $("btnBackToEntry").addEventListener("click", () => showView("viewStudentEntry"));
     $("formStudentProfile").addEventListener("submit", submitProfileAndEnterRoom);
+
+    // Student Lobby
     $("btnEditProfileInLobby").addEventListener("click", () => openProfileCustomizationView(state.activePin));
     $("btnLeaveLobby").addEventListener("click", () => {
       stopStudentPolling();
@@ -2316,18 +2922,24 @@
       state.player = null;
       showView("viewStudentEntry");
     });
+    $("btnToggleLobbyMotion").addEventListener("click", () => {
+      if (!state.studentLobbyStage) return;
+      const next = !state.studentLobbyStage.isPaused();
+      state.studentLobbyStage.setPaused(next);
+      $("btnToggleLobbyMotion").setAttribute("aria-pressed", next ? "true" : "false");
+      $("btnToggleLobbyMotion").textContent = next ? "Lanjutkan Gerakan" : "Jeda Gerakan";
+    });
 
-    // Active Question Arena Controls
+    // Arena controls
     $("btnSubmitMultiChoice").addEventListener("click", () => {
       submitCurrentAnswer(Array.from(state.multiSelection), false);
     });
-
     $("formShortAnswer").addEventListener("submit", e => {
       e.preventDefault();
       submitCurrentAnswer($("inputShortAnswer").value.trim(), false);
     });
 
-    // Proctor Warning & Lock Screen
+    // ProctorGuard Warning & Locked
     $("btnAcknowledgeWarning").addEventListener("click", async () => {
       closeModal("modalProctorWarning");
       if (state.room && state.room.settings && state.room.settings.requireFullscreen !== false) {
@@ -2348,7 +2960,7 @@
         saveReceipt(state.activePin, res.receiptToken);
         applyIncomingStudentSync(res, false);
         if (res.player && res.player.status === "locked") {
-          showToast("Masih terkunci. Tunggu Guru menekan tombol Buka Kunci.");
+          showToast("Masih terkunci. Minta Guru menekan tombol Buka Kunci.");
         }
       } catch (e) {}
     });
@@ -2360,26 +2972,104 @@
       showView("viewStudentEntry");
     });
 
-    // Teacher Studio
-    $("formTeacherPin").addEventListener("submit", handleTeacherPinSubmit);
+    // Multi-Teacher Auth
+    $("authTabLogin").addEventListener("click", () => switchAuthTab("login"));
+    $("authTabRegister").addEventListener("click", () => switchAuthTab("register"));
+    $("authTabAdmin").addEventListener("click", () => switchAuthTab("admin"));
+    $("formTeacherLogin").addEventListener("submit", handleTeacherLoginSubmit);
+    $("formTeacherRegister").addEventListener("submit", handleTeacherRegisterSubmit);
+    $("formTeacherAdminPin").addEventListener("submit", handleTeacherAdminPinSubmit);
+    $("btnTeacherLogout").addEventListener("click", logoutTeacher);
+
+    // Teacher Workspace Tabs
     $("btnTeacherRefresh").addEventListener("click", () => loadTeacherOverview());
     $("tabBtnBank").addEventListener("click", () => switchTeacherTab("bank"));
     $("tabBtnLive").addEventListener("click", () => switchTeacherTab("live"));
     $("tabBtnHistory").addEventListener("click", () => switchTeacherTab("history"));
     $("btnJumpToBankFromLive").addEventListener("click", () => switchTeacherTab("bank"));
+    $("inputBankSearch").addEventListener("input", () => renderQuizBankCards());
 
+    // Builder & Word (.docx)
     $("btnCreateNewQuiz").addEventListener("click", () => openQuizBuilderModal(""));
+    $("btnOpenDocxImportTop").addEventListener("click", () => openDocxImportModal());
+    $("btnOpenDocxFromBuilder").addEventListener("click", () => openDocxImportModal());
+    $("btnDownloadDocxTemplate").addEventListener("click", () => window.QuizDocx?.downloadTemplateDocx());
+    $("btnDownloadDocxTemplateInModal").addEventListener("click", () => window.QuizDocx?.downloadTemplateDocx());
+
     $("btnAddBuilderQuestion").addEventListener("click", () => {
       syncBuilderDomToState();
-      state.builderQuestions.push(makeBlankQuestion(state.builderQuestions.length + 1));
+      state.builderQuestions.push(makeBlankQuestion());
       renderBuilderQuestions();
     });
     $("formQuizBuilder").addEventListener("submit", handleSaveBuilderQuiz);
+    $("btnExportBuilderDocx").addEventListener("click", () => {
+      syncBuilderDomToState();
+      if (!window.QuizDocx) return;
+      window.QuizDocx.downloadQuizDocx({
+        title: $("builderQuizTitle").value.trim() || "Naskah Soal Kuis",
+        subjectLabel: $("builderQuizSubject").value.trim() || "Umum",
+        gradeLevel: $("builderQuizGrade").value.trim() || "Semua Kelas",
+        questions: state.builderQuestions
+      }, true);
+      showToast("Naskah soal Word (.docx) diunduh.");
+    });
+
+    // Word File Dropzone & File Input
+    const dz = $("docxDropzone");
+    if (dz) {
+      dz.addEventListener("dragover", e => { e.preventDefault(); dz.classList.add("is-dragover"); });
+      dz.addEventListener("dragleave", () => dz.classList.remove("is-dragover"));
+      dz.addEventListener("drop", e => {
+        e.preventDefault();
+        dz.classList.remove("is-dragover");
+        const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+        if (f) handleDocxFileSelected(f);
+      });
+    }
+    $("inputDocxFile").addEventListener("change", e => {
+      const f = e.target.files && e.target.files[0];
+      if (f) handleDocxFileSelected(f);
+    });
+    $("inputDocxKeyFile").addEventListener("change", async e => {
+      const f = e.target.files && e.target.files[0];
+      if (!f || !state.docxDraft || !window.QuizDocx) return;
+      try {
+        const keyMap = await window.QuizDocx.extractAnswerKeysFromDocxFile(f);
+        const cnt = applyKeyMapToList(state.docxDraft.questions, keyMap);
+        renderDocxDraftPreview();
+        showToast(cnt > 0 ? `${cnt} kunci jawaban dipasangkan dari file Word!` : "Tidak ditemukan pola kunci A-E pada file tersebut.");
+      } catch (err) {
+        showToast("Gagal membaca file kunci Word.");
+      }
+    });
+    $("btnApplyDocxPreviewKeys").addEventListener("click", () => {
+      if (!state.docxDraft || !window.QuizDocx) return;
+      const keyMap = window.QuizDocx.parseBulkAnswerKeyText($("inputDocxBulkKeys").value);
+      const cnt = applyKeyMapToList(state.docxDraft.questions, keyMap);
+      renderDocxDraftPreview();
+      showToast(cnt > 0 ? `${cnt} kunci jawaban berhasil dipasangkan!` : "Format kunci belum dikenali. Contoh: 1.B 2.C 3.A atau BCADE.");
+    });
+    $("btnConfirmDocxImport").addEventListener("click", confirmDocxImportToBuilder);
+
+    // Bulk Keys inside Builder & Quick Text Import
+    $("btnOpenBulkKeyModal").addEventListener("click", () => {
+      $("textareaBulkKeys").value = "";
+      openModal("modalBulkKey");
+    });
+    $("btnApplyBuilderBulkKeys").addEventListener("click", () => {
+      if (!window.QuizDocx) return;
+      syncBuilderDomToState();
+      const keyMap = window.QuizDocx.parseBulkAnswerKeyText($("textareaBulkKeys").value);
+      const cnt = applyKeyMapToList(state.builderQuestions, keyMap);
+      closeModal("modalBulkKey");
+      renderBuilderQuestions();
+      showToast(cnt > 0 ? `${cnt} kunci soal berhasil diperbarui!` : "Format kunci tidak dikenali.");
+    });
     $("btnOpenQuickImport").addEventListener("click", () => openModal("modalQuickImport"));
     $("btnApplyQuickImport").addEventListener("click", applyQuickTextImport);
 
+    // Live Room Controls & Exports
     $("formCreateRoomSettings").addEventListener("submit", handleCreateRoomSubmit);
-
     $("selectActiveLiveRoom").addEventListener("change", e => {
       state.activeTeacherPin = e.target.value;
       fetchActiveTeacherRoomDetail();
@@ -2390,94 +3080,64 @@
       const link = buildJoinLink(state.activeTeacherPin);
       try {
         await navigator.clipboard.writeText(link);
-        showToast("Link undangan disalin: " + link);
+        showToast("Link disalin: " + link);
       } catch (e) {
         showToast(link);
       }
     });
-
     $("btnCopyRoomPin").addEventListener("click", async () => {
       if (!state.activeTeacherPin) return;
       try {
         await navigator.clipboard.writeText(state.activeTeacherPin);
-        showToast("Kode ruang " + state.activeTeacherPin + " disalin.");
+        showToast("Kode " + state.activeTeacherPin + " disalin.");
       } catch (e) {}
     });
-
     $("btnEnlargeQrModal").addEventListener("click", () => {
       if (!state.activeTeacherPin || !window.QuizQR) return;
       const link = buildJoinLink(state.activeTeacherPin);
-      $("bigQrModalSvgWrap").innerHTML = window.QuizQR.toSVG(link, {
-        size: 310,
-        margin: 3,
-        label: "Kode QR Proyektor Ruang " + state.activeTeacherPin
-      });
+      $("bigQrModalSvgWrap").innerHTML = window.QuizQR.toSVG(link, { size: 300, margin: 3, label: "QR Ruang " + state.activeTeacherPin });
       $("bigQrModalPin").textContent = formatPinDisplay(state.activeTeacherPin);
       $("bigQrModalUrl").textContent = link;
       openModal("modalBigQr");
     });
 
-    $("btnLiveSubArena").addEventListener("click", () => {
-      state.liveSubTab = "arena";
-      renderActiveTeacherRoomDetail();
-    });
-    $("btnLiveSubProctor").addEventListener("click", () => {
-      state.liveSubTab = "proctor";
-      renderActiveTeacherRoomDetail();
-    });
-    $("btnLiveSubAnalysis").addEventListener("click", () => {
-      state.liveSubTab = "analysis";
-      renderActiveTeacherRoomDetail();
-    });
+    $("btnLiveSubArena").addEventListener("click", () => { state.liveSubTab = "arena"; renderActiveTeacherRoomDetail(); });
+    $("btnLiveSubProctor").addEventListener("click", () => { state.liveSubTab = "proctor"; renderActiveTeacherRoomDetail(); });
+    $("btnLiveSubResults").addEventListener("click", () => { state.liveSubTab = "results"; renderActiveTeacherRoomDetail(); });
+    $("btnLiveSubAnalysis").addEventListener("click", () => { state.liveSubTab = "analysis"; renderActiveTeacherRoomDetail(); });
 
     $("btnLiveExportExcel").addEventListener("click", () => exportRoomToExcel(state.activeTeacherPin));
+    $("btnLiveExportCsv").addEventListener("click", () => exportRoomToCsv(state.activeTeacherPin));
+    $("btnLivePrintTable").addEventListener("click", () => {
+      state.liveSubTab = "results";
+      renderActiveTeacherRoomDetail();
+      setTimeout(() => window.print(), 120);
+    });
     $("btnLivePushToNilai").addEventListener("click", () => openPushToNilaiTpModal(state.activeTeacherPin));
     $("formPushNilaiTp").addEventListener("submit", handlePushToNilaiTpSubmit);
 
-    // OAuth & Domain Settings Modal
-    $("btnOpenOAuthConfig").addEventListener("click", () => {
-      $("inputShareDomainPref").value = state.config.shareDomainPref || "auto";
-      $("inputGoogleClientId").value = state.config.googleClientId || "";
-      openModal("modalOAuthConfig");
-    });
-
-    $("formOAuthConfig").addEventListener("submit", e => {
-      e.preventDefault();
-      state.config.shareDomainPref = $("inputShareDomainPref").value;
-      state.config.googleClientId = $("inputGoogleClientId").value.trim();
-      try {
-        localStorage.setItem(LS_CONFIG, JSON.stringify(state.config));
-      } catch (err) {}
-      closeModal("modalOAuthConfig");
-      showToast("Pengaturan domain & Google OAuth disimpan.");
-      if (state.activeRoomDetail) renderActiveTeacherRoomDetail();
-    });
-
-    // Close modal buttons & Escape key handler + Arena Keyboard Shortcuts (1-4 / A-D)
+    // Close modals & Keyboard Shortcuts (Escape + A-E / 1-5 in arena)
     document.querySelectorAll("[data-close-modal]").forEach(btn => {
       btn.addEventListener("click", () => closeModal(btn.getAttribute("data-close-modal")));
     });
 
     document.addEventListener("keydown", e => {
       if (e.key === "Escape") {
-        const openModals = Array.from(document.querySelectorAll(".modal-backdrop:not([hidden])"));
-        // Proctor warning modal requires explicit acknowledge click so fullscreen can be requested via user gesture
-        const closable = openModals.filter(m => m.id !== "modalProctorWarning");
-        if (closable.length > 0) {
+        const openModals = Array.from(document.querySelectorAll(".modal-backdrop:not([hidden])")).filter(m => m.id !== "modalProctorWarning");
+        if (openModals.length > 0) {
           e.preventDefault();
-          closeModal(closable[closable.length - 1].id);
+          closeModal(openModals[openModals.length - 1].id);
           return;
         }
       }
 
-      // Keyboard 1-4 / A-D in active MCQ arena
-      if (!$("viewStudentArena").hidden && state.currentQuestion && !state.submittingAnswer) {
+      if (!$("viewStudentArena").hidden && $("arenaIntermissionCard").hidden && state.currentQuestion && !state.submittingAnswer) {
         const tag = (document.activeElement && document.activeElement.tagName) || "";
         if (tag === "INPUT" || tag === "TEXTAREA") return;
         const q = state.currentQuestion;
         if (q.type === "mcq" || q.type === "tf") {
           const k = e.key.toUpperCase();
-          const mapIdx = { "1": 0, "A": 0, "2": 1, "B": 1, "3": 2, "C": 2, "4": 3, "D": 3 };
+          const mapIdx = { "1": 0, "A": 0, "2": 1, "B": 1, "3": 2, "C": 2, "4": 3, "D": 3, "5": 4, "E": 4 };
           if (Object.prototype.hasOwnProperty.call(mapIdx, k)) {
             const idx = mapIdx[k];
             if (q.options && idx < q.options.length) {
@@ -2491,12 +3151,6 @@
   }
 
   function handleInitialUrlParams() {
-    const host = (window.location.hostname || "").toLowerCase();
-    if (host === "quiz.smkbinabangsa.biz.id" || host.startsWith("quiz.")) {
-      $("brandHomeLink").setAttribute("href", "/");
-      $("brandDomainSub").textContent = host;
-    }
-
     const params = new URLSearchParams(window.location.search);
     const modeParam = (params.get("mode") || "").toLowerCase();
     const pinParam = extractPinFromInput(params.get("pin") || params.get("code") || params.get("room") || "");
@@ -2514,6 +3168,7 @@
 
   document.addEventListener("DOMContentLoaded", () => {
     loadLocalPreferences();
+    renderHeroShowcase();
     bindEvents();
     showView("viewStudentEntry");
     handleInitialUrlParams();

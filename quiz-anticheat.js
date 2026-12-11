@@ -121,10 +121,9 @@
   }
 
   function captureBaselineViewport() {
-    const sw = (window.screen && window.screen.availWidth) || window.innerWidth;
-    const sh = (window.screen && window.screen.availHeight) || window.innerHeight;
-    ProctorGuard.baselineWidth = Math.max(window.innerWidth, Math.round(sw * 0.85));
-    ProctorGuard.baselineHeight = Math.max(window.innerHeight, Math.round(sh * 0.72));
+    ProctorGuard.baselineWidth = Math.max(window.innerWidth || 0, 1);
+    ProctorGuard.baselineHeight = Math.max(window.innerHeight || 0, 1);
+    ProctorGuard.baselinePortrait = (window.innerHeight || 0) >= (window.innerWidth || 0);
   }
 
   // --------------------------------------------------------------------------
@@ -177,18 +176,33 @@
     }
   }
 
+  function handleOrientationReset() {
+    if (!ProctorGuard.active) return;
+    ProctorGuard.suppressUntil = Date.now() + 900;
+    setTimeout(captureBaselineViewport, 350);
+  }
+
   function handleResizeCheck() {
     if (!ProctorGuard.active) return;
     if (Date.now() < ProctorGuard.suppressUntil) return;
 
     const w = window.innerWidth;
     const h = window.innerHeight;
-    const availW = (window.screen && window.screen.availWidth) || ProctorGuard.baselineWidth || w;
-    const baseH = ProctorGuard.baselineHeight || h;
+    const isPortraitNow = h >= w;
 
-    const widthShrink = availW > 0 && w / availW < 0.78;
-    // Exempt height shrink when mobile virtual keyboard opens for short-answer input
-    const heightShrink = !isTextEntryFocused() && baseH > 0 && h / baseH < 0.66;
+    // Ignore natural phone rotation (portrait <-> landscape)
+    if (typeof ProctorGuard.baselinePortrait === "boolean" && isPortraitNow !== ProctorGuard.baselinePortrait) {
+      captureBaselineViewport();
+      return;
+    }
+
+    const baseW = ProctorGuard.baselineWidth || w;
+    const baseH = ProctorGuard.baselineHeight || h;
+    const screenW = (window.screen && window.screen.availWidth) || baseW;
+
+    const widthShrink = (baseW > 0 && w / baseW < 0.76) || (screenW >= 900 && w / screenW < 0.72);
+    // Exempt mobile virtual keyboard & minor iOS/Android address-bar height changes
+    const heightShrink = !isTextEntryFocused() && baseH > 0 && h / baseH < 0.62;
 
     if (widthShrink || heightShrink) {
       recordEpisodeSignal(
@@ -352,6 +366,7 @@
     window.addEventListener("blur", handleWindowBlur);
     window.addEventListener("pagehide", handlePageHide);
     document.addEventListener("fullscreenchange", handleFullscreenChange);
+    window.addEventListener("orientationchange", handleOrientationReset);
     window.addEventListener("resize", handleResizeCheck);
     if (window.visualViewport) {
       window.visualViewport.addEventListener("resize", handleResizeCheck);
@@ -380,6 +395,7 @@
     window.removeEventListener("blur", handleWindowBlur);
     window.removeEventListener("pagehide", handlePageHide);
     document.removeEventListener("fullscreenchange", handleFullscreenChange);
+    window.removeEventListener("orientationchange", handleOrientationReset);
     window.removeEventListener("resize", handleResizeCheck);
     if (window.visualViewport) {
       window.visualViewport.removeEventListener("resize", handleResizeCheck);
