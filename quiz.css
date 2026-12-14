@@ -1428,7 +1428,10 @@ textarea::placeholder {
 
 .lobby-actor {
   position: absolute;
+  left: 0;
+  top: 0;
   transform: translate(-50%, -82%);
+  will-change: transform;
   display: flex;
   flex-direction: column;
   align-items: center;
@@ -3155,4 +3158,273 @@ body:has(.modal-backdrop:not([hidden])) {
   .data-table { min-width: 0; font-size: 9.5pt; }
   .data-table th, .data-table td { border: 1px solid #bbb; padding: 6px 8px; }
   .data-table th:last-child, .data-table td:last-child { display: none; }
+}
+
+
+/* ==========================================================================
+ * 2026-12 · LEMARI DANDAN WARDROBE, LIVE SCORE, BUKTI NILAI & SCALE POLISH
+ * ========================================================================== */
+.ward-actions {
+  display: flex;
+  gap: 8px;
+  width: 100%;
+}
+.ward-actions .btn { flex: 1; min-width: 0; }
+
+.wardrobe {
+  display: grid;
+  gap: 12px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+  min-width: 0;
+}
+.wardrobe-title { font-size: 18px; margin: 0; }
+.wardrobe-sub { font-size: 12.5px; color: var(--soft); margin: 2px 0 0; }
+
+.ward-preset-row {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  scrollbar-width: thin;
+  padding-bottom: 4px;
+}
+.ward-preset {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+  min-height: 48px;
+  padding: 4px 12px 4px 4px;
+  border-radius: 14px;
+  border: 1.3px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.ward-preset:hover { border-color: var(--purple); }
+.ward-preset-thumb { display: inline-flex; width: 40px; height: 40px; }
+
+.ward-tabs {
+  display: flex;
+  gap: 6px;
+  overflow-x: auto;
+  scrollbar-width: none;
+  padding: 4px;
+  border-radius: 14px;
+  background: var(--light);
+}
+.ward-tabs::-webkit-scrollbar { display: none; }
+.ward-tab {
+  flex: none;
+  min-height: 40px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--soft);
+  font-size: 13px;
+  font-weight: 750;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.ward-tab[aria-selected="true"] {
+  background: var(--surface);
+  color: var(--purple);
+  box-shadow: 0 1px 0 var(--line), 0 4px 12px rgba(73, 32, 195, 0.12);
+}
+
+.ward-panel { display: grid; gap: 14px; min-width: 0; }
+.ward-group { display: grid; gap: 8px; min-width: 0; }
+.ward-count {
+  font-size: 11px;
+  color: var(--soft);
+  background: var(--light);
+  border-radius: 99px;
+  padding: 1px 8px;
+}
+.ward-note {
+  font-size: 12.5px;
+  color: var(--soft);
+  background: var(--light);
+  border-radius: 12px;
+  padding: 10px 12px;
+  margin: 0;
+}
+
+.ward-card-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(86px, 1fr));
+  gap: 8px;
+}
+.ward-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 4px;
+  min-height: 98px;
+  padding: 6px 4px 8px;
+  border-radius: 14px;
+  border: 1.5px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+  transition: border-color 0.15s, transform 0.15s, box-shadow 0.15s;
+  min-width: 0;
+}
+.ward-card:hover { border-color: #b9a7ff; transform: translateY(-1px); }
+.ward-card[aria-pressed="true"] {
+  border-color: var(--purple);
+  box-shadow: 0 0 0 2px rgba(101, 56, 232, 0.22);
+  background: linear-gradient(180deg, var(--surface), var(--light));
+}
+.ward-thumb {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  height: 64px;
+  overflow: hidden;
+  border-radius: 10px;
+}
+.ward-thumb svg { max-height: 64px; width: auto; }
+.ward-label {
+  font-size: 11.5px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+
+.ward-swatch-row { display: flex; flex-wrap: wrap; gap: 8px; }
+.ward-swatch {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-height: 40px;
+  padding: 0 12px 0 6px;
+  border-radius: 99px;
+  border: 1.5px solid var(--line);
+  background: var(--surface);
+  color: var(--ink);
+  font-size: 12.5px;
+  font-weight: 700;
+  cursor: pointer;
+}
+.ward-swatch[aria-pressed="true"] {
+  border-color: var(--purple);
+  box-shadow: 0 0 0 2px rgba(101, 56, 232, 0.22);
+}
+.ward-swatch-dot {
+  width: 26px;
+  height: 26px;
+  border-radius: 50%;
+  border: 2px solid #fff;
+  box-shadow: 0 0 0 1px rgba(29, 24, 56, 0.18);
+  flex: none;
+}
+
+/* Swatch thumbs, crops and finished avatar stay static (no blink) to save paint work */
+.ward-thumb .char-eyes,
+.ward-preset-thumb .char-eyes,
+.is-crop .char-eyes,
+body[data-screen="quiz"] .char-eyes,
+.lobby-playground.is-paused .char-eyes { animation: none !important; }
+
+/* Stage overflow badge: "+N peserta lainnya" */
+.lobby-overflow-badge {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 200;
+  background: rgba(29, 24, 56, 0.82);
+  color: #fff;
+  font-size: 12.5px;
+  font-weight: 750;
+  padding: 6px 12px;
+  border-radius: 99px;
+  pointer-events: none;
+}
+
+/* Arena live score */
+.tag-score {
+  background: #fff6cc;
+  color: #6b4a00;
+  border-color: #f2d36b;
+  font-weight: 800;
+}
+[data-theme="dark"] .tag-score { background: #3b3214; color: #ffe27a; border-color: #6b5a1f; }
+
+.intermission-card.is-correct #intermissionTitle { color: var(--green); }
+.intermission-card.is-wrong #intermissionTitle { color: var(--red); }
+
+/* Finished screen stats & receipt */
+.finished-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(150px, 1fr));
+  gap: 12px;
+  margin-top: 20px;
+}
+.finished-stats[hidden] { display: none; }
+.finished-stat {
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 18px;
+  padding: 14px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.finished-stat-label { font-size: 12.5px; font-weight: 700; color: var(--soft); }
+.finished-stat strong { font-size: 28px; line-height: 1.1; color: var(--ink); }
+.finished-stat.is-correct strong { color: var(--green); }
+.finished-stat.is-wrong strong { color: var(--red); }
+
+.finished-receipt-panel {
+  margin-top: 16px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
+}
+.finished-receipt-id { display: flex; align-items: center; gap: 12px; min-width: 0; flex: 1 1 280px; }
+.finished-receipt-label { font-size: 12px; font-weight: 750; color: var(--soft); text-transform: uppercase; letter-spacing: 0.06em; }
+.finished-receipt-code {
+  font-size: clamp(17px, 2.4vw, 22px);
+  font-weight: 800;
+  color: var(--purple);
+  overflow-wrap: anywhere;
+}
+.finished-actions { display: flex; gap: 10px; flex-wrap: wrap; }
+#finishedReceiptBadge { max-width: 100%; overflow-wrap: anywhere; }
+
+/* Teacher tables */
+.receipt-cell { font-size: 12.5px; font-weight: 750; white-space: nowrap; }
+.nowrap-cell { white-space: nowrap; }
+.table-pager {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 12px;
+  font-size: 13px;
+  color: var(--soft);
+}
+.table-more-note { font-size: 13px; color: var(--soft); margin: 10px 2px 0; }
+
+/* Studio Guru minimal footer */
+.site-footer-min { padding-top: 18px; }
+.site-footer-min .footer-bar { margin-top: 0; border-top: 0; padding-top: 0; }
+
+@media (max-width: 560px) {
+  .ward-card-grid { grid-template-columns: repeat(auto-fill, minmax(74px, 1fr)); gap: 6px; }
+  .ward-card { min-height: 88px; }
+  .ward-thumb { height: 54px; }
+  .ward-thumb svg { max-height: 54px; }
+  .finished-actions, .finished-actions .btn { width: 100%; }
+  .finished-stat strong { font-size: 24px; }
 }

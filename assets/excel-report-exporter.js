@@ -2405,24 +2405,25 @@
     const pin = opts.pin || "-";
     const players = Array.isArray(opts.players) ? opts.players : [];
 
-    sh.setColWidths([7, 11, 14, 30, 10, 10, 11, 13, 13, 13, 15, 16]);
+    sh.setColWidths([7, 11, 14, 30, 10, 10, 11, 13, 13, 13, 15, 16, 24]);
 
     sh.setRowHeight(1, 44);
-    sh.setMergedValue(1, 1, 1, 12, `DAFTAR NILAI RUANGKUIS (${quizTitle.toUpperCase()})`, P.banner);
+    sh.setMergedValue(1, 1, 1, 13, `DAFTAR NILAI RUANGKUIS (${quizTitle.toUpperCase()})`, P.banner);
 
     sh.setRowHeight(2, 22);
     sh.setMergedValue(2, 1, 2, 3, "Guru & Kode Ruang  :", P.metaLabel);
-    sh.setMergedValue(2, 4, 2, 12, `${teacherName}   |   Kode PIN: ${pin}   |   KKM: ${kkm}`, P.metaValue);
+    sh.setMergedValue(2, 4, 2, 13, `${teacherName}   |   Kode PIN: ${pin}   |   KKM: ${kkm}`, P.metaValue);
 
     sh.setRowHeight(3, 22);
     sh.setMergedValue(3, 1, 3, 3, "Mata Pelajaran  :", P.metaLabel);
-    sh.setMergedValue(3, 4, 3, 12, `${subjectLabel}   |   Diekspor: ${formatIndonesianDate(new Date())}`, P.metaValue);
+    sh.setMergedValue(3, 4, 3, 13, `${subjectLabel}   |   Diekspor: ${formatIndonesianDate(new Date())}`, P.metaValue);
 
     sh.setRowHeight(4, 8);
     sh.setRowHeight(5, 28);
     const headers = [
       "RANK", "NO. ABSEN", "KELAS", "NAMA PESERTA",
-      "BENAR", "SALAH", "TOTAL SOAL", "NILAI (0-100)", "KETUNTASAN", "POIN", "PELANGGARAN", "STATUS"
+      "BENAR", "SALAH", "TOTAL SOAL", "NILAI (0-100)", "KETUNTASAN", "POIN", "PELANGGARAN", "STATUS",
+      "KODE BUKTI NILAI"
     ];
     headers.forEach((h, i) => sh.setCell(5, i + 1, h, i < 4 ? P.thGray : P.thGreenSub));
 
@@ -2454,6 +2455,7 @@
       sh.setCell(r, 10, Number(p.totalPoints || 0), alt ? P.tdCenterAlt : P.tdCenter);
       sh.setCell(r, 11, warns, warns > 2 ? P.attA : (warns > 0 ? P.attS : P.attH));
       sh.setCell(r, 12, stLabel, p.status === "locked" ? P.attA : P.attH);
+      sh.setCell(r, 13, String(p.receiptCode || "-"), alt ? P.tdCenterAlt : P.tdCenter);
       r++;
     });
 
@@ -2466,11 +2468,11 @@
         formula: `IF(COUNT(H${dataStartRow}:H${dataEndRow})=0,"",ROUND(AVERAGE(H${dataStartRow}:H${dataEndRow}),1))`,
         resultType: "num"
       });
-      sh.setMergedValue(r, 9, r, 12, `Total Peserta: ${players.length}`, P.infoStrip);
+      sh.setMergedValue(r, 9, r, 13, `Total Peserta: ${players.length}`, P.infoStrip);
       r += 2;
     }
 
-    addSignatureBlock(sh, P, r, 10, 12, teacherName, "Guru Mata Pelajaran,");
+    addSignatureBlock(sh, P, r, 11, 13, teacherName, "Guru Mata Pelajaran,");
     sh.freeze(5, 4);
     sh.setPrint({ orientation: "landscape", fitToWidth: 1, fitToHeight: players.length <= 40 ? 1 : 0, repeatRows: "$1:$5" });
     return sh;

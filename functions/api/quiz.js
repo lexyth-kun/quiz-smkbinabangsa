@@ -28,6 +28,8 @@ const MEM = {
   roomIndex: {},
   rooms: {},
   players: {},        // key: `${pin}__${playerId}`
+  roomPlayers: {},    // key: pin -> Map(playerId -> player)  (O(1) per-room index)
+  bankDeletedIds: new Set(), // tombstones so a deleted quiz never resurrects on merge
   vaultCache: {},     // key: `${pin}__${cipherHash}` -> decrypted vault obj
   lastCloudWrite: {}, // key: cloudKeyId -> timestamp ms
   lobbyTopCache: {},  // key: pin -> { at, total, top }
@@ -60,6 +62,12 @@ function jsonResp(obj, status = 200) {
 
 function getSecret(env) {
   return (env && env.QUIZ_VAULT_SECRET) ? String(env.QUIZ_VAULT_SECRET) : FALLBACK_VAULT_SECRET;
+}
+
+// Shared admin PIN login is OFF by default: every teacher must register a personal account so
+// rooms of different teachers never mix. Set env QUIZ_ALLOW_ADMIN_PIN="1" to re-enable it.
+function isAdminPinEnabled(env) {
+  return Boolean(env && String(env.QUIZ_ALLOW_ADMIN_PIN || "") === "1");
 }
 
 function getTeacherPin(env) {
@@ -234,12 +242,128 @@ function normalizeUsername(raw) {
     .slice(0, 64);
 }
 
+// ============================================================================
+// SMK BINA BANGSA CLASS LABELS & OFFICIAL "BUKTI NILAI" RECEIPT CODE
+// Format: [TINGKAT]-[JURUSAN]-[INISIAL_NAMA]-[SINGKATAN_MAPEL]-[NO_ABSEN]
+// e.g. Adrian Ali Muthi, XI DKV 1, Editing Audio & Video, absen 14 -> XI-DKV-AAM-EAV-14
+// (Kept identical to RuangKuisReceipt in quiz-app.js.)
+// ============================================================================
+const LEVEL_MAP = { X: "X", XI: "XI", XII: "XII", "10": "X", "11": "XI", "12": "XII" };
+const MAJOR_ALIASES = { DKV: "DKV", MPLB: "MPLB", OTKP: "MPLB", PM: "PM", BDP: "PM", AKL: "AKL" };
+const CLASS_MARKER_TOKENS = new Set(["DKV", "MPLB", "OTKP", "PM", "BDP", "AKL", "TKJ", "RPL", "IPA", "IPS", "X", "XI", "XII"]);
+const SUBJECT_STOPWORDS = new Set(["DAN", "AND", "DI", "KE", "DARI", "UNTUK", "YANG", "ATAU", "THE", "OF", "PADA", "DENGAN"]);
+const SUBJECT_EXACT = { "BAHASA INDONESIA": "BIND", "BAHASA INGGRIS": "BING" };
+const SUBJECT_SINGLE_WORD = {
+  MATEMATIKA: "MTK", INFORMATIKA: "INF", SEJARAH: "SEJ", FISIKA: "FIS", KIMIA: "KIM",
+  BIOLOGI: "BIO", EKONOMI: "EKO", SOSIOLOGI: "SOS", GEOGRAFI: "GEO", AKUNTANSI: "AKT",
+  KEWIRAUSAHAAN: "KWU", PERPAJAKAN: "PJK", PEMASARAN: "PMS", ANIMASI: "ANM", FOTOGRAFI: "FTG"
+};
+
+function stripDiacritics(s) {
+  return String(s || "").normalize("NFD").replace(/[̀-ͯ]/g, "");
+}
+
+function parseClassLabel(raw) {
+  let s = stripDiacritics(raw).toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
+  s = s.replace(/\b(XII|XI|X)(DKV|MPLB|OTKP|PM|BDP|AKL)/g, "$1 $2");
+  s = s.replace(/([A-Z])(\d)/g, "$1 $2").replace(/(\d)([A-Z])/g, "$1 $2");
+  const tokens = s.split(/\s+/).filter(Boolean);
+  let level = "";
+  let major = "";
+  let rombel = "";
+  let otherMajor = "";
+  for (const tk of tokens) {
+    if (!level && LEVEL_MAP[tk]) { level = LEVEL_MAP[tk]; continue; }
+    if (!major && MAJOR_ALIASES[tk]) { major = MAJOR_ALIASES[tk]; continue; }
+    if (!rombel && (level || major) && /^\d{1,2}$/.test(tk)) { rombel = String(parseInt(tk, 10)); continue; }
+    if (!otherMajor && /^[A-Z]{2,6}$/.test(tk)) otherMajor = tk;
+  }
+  return { level, major, rombel, otherMajor };
+}
+
+function normalizeClassLabel(raw) {
+  const clean = String(raw || "").trim().replace(/\s+/g, " ").toUpperCase().slice(0, 32);
+  if (!clean) return "";
+  const p = parseClassLabel(clean);
+  if (p.level && p.major) return `${p.level} ${p.major}${p.rombel ? " " + p.rombel : ""}`;
+  return clean.replace(/^(10|11|12)\b/, m => LEVEL_MAP[m]);
+}
+
+function nameInitials(name) {
+  const words = stripDiacritics(name)
+    .split(/[\s\-.]+/)
+    .map(w => w.replace(/[^A-Za-z]/g, ""))
+    .filter(Boolean);
+  return words.map(w => w[0].toUpperCase()).join("").slice(0, 6) || "NN";
+}
+
+function subjectAbbrev(label) {
+  const raw = stripDiacritics(label);
+  const parenTokens = [];
+  const base = raw.replace(/\(([^)]*)\)/g, (_, inner) => {
+    parenTokens.push(String(inner || "").trim());
+    return " ";
+  });
+  const upBase = base.toUpperCase().replace(/[^A-Z0-9& ]+/g, " ").replace(/\s+/g, " ").trim();
+  if (SUBJECT_EXACT[upBase]) return SUBJECT_EXACT[upBase];
+
+  const parenAcr = parenTokens.find(t =>
+    /^[A-Za-z]{2,6}$/.test(t) &&
+    (t.match(/[A-Z]/g) || []).length >= 2 &&
+    !CLASS_MARKER_TOKENS.has(t.toUpperCase())
+  );
+  if (parenAcr) return parenAcr.toUpperCase();
+
+  const words = [];
+  base.split(/\s+/).forEach(w => {
+    const cleanW = w.replace(/[^A-Za-z0-9-]/g, "");
+    if (!cleanW) return;
+    const parts = cleanW.split("-").filter(Boolean);
+    if (parts.length === 2 && parts[0].toLowerCase() === parts[1].toLowerCase()) {
+      words.push(parts[0]); // reduplikasi "Dasar-Dasar" = 1 kata
+    } else {
+      parts.forEach(pt => words.push(pt));
+    }
+  });
+  const meaningful = words.filter(w => /^[A-Za-z]/.test(w) && !SUBJECT_STOPWORDS.has(w.toUpperCase()));
+  if (meaningful.length === 0) return "UMUM";
+  const isAcronym = w => /^[A-Z]{2,6}$/.test(w);
+  if (meaningful.length === 1) {
+    const w = meaningful[0];
+    const up = w.toUpperCase();
+    if (SUBJECT_SINGLE_WORD[up]) return SUBJECT_SINGLE_WORD[up];
+    if (isAcronym(w)) return w;
+    return up.replace(/[^A-Z]/g, "").slice(0, 3) || "UMUM";
+  }
+  return meaningful.map(w => (isAcronym(w) ? w : w[0].toUpperCase())).join("").slice(0, 8);
+}
+
+function receiptAbsent(raw) {
+  const s = String(raw ?? "").trim();
+  if (/^\d+$/.test(s) && parseInt(s, 10) > 0) return String(parseInt(s, 10)).padStart(2, "0");
+  return s.toUpperCase().replace(/[^A-Z0-9]/g, "") || "00";
+}
+
+function buildReceiptCode(info) {
+  const d = info || {};
+  const p = parseClassLabel(d.classCode);
+  const level = p.level || "UMUM";
+  const major = p.major || p.otherMajor || "UMUM";
+  return [level, major, nameInitials(d.name), subjectAbbrev(d.subjectLabel), receiptAbsent(d.absentNumber)].join("-");
+}
+
+function receiptCodeFor(room, player) {
+  return buildReceiptCode({
+    name: player && player.name,
+    classCode: player && player.classCode,
+    subjectLabel: room && room.subjectLabel,
+    absentNumber: player && player.absentNumber
+  });
+}
+
 function cleanClassLabel(cls) {
-  const raw = String(cls || "")
-    .trim()
-    .replace(/\s+/g, " ")
-    .slice(0, 32);
-  return raw ? raw.toUpperCase() : "UMUM";
+  const normalized = normalizeClassLabel(cls);
+  return normalized || "UMUM";
 }
 
 function cleanAbsentNumber(raw) {
@@ -252,190 +376,107 @@ function cleanAbsentNumber(raw) {
   return s;
 }
 
+// Avatar specs: legacy "v2|gender|hair|skin|hairColor|glasses|expr|bottom" (8 fields) and
+// Dress-Up "v3|gender|hair|skin|hairColor|glasses|expr|bottom|outfit|headwear|prop|cheek|shoes|aura".
+// The client renderer re-validates every field against its catalog, so only the charset is enforced here.
+const DEFAULT_AVATAR_SPEC = "v3|male|side|t2|h1|none|smile|pants|osis|none|none|none|sneaker|none";
+
 function sanitizeAvatarSpec(raw) {
-  const s = String(raw || "").trim().slice(0, 120);
-  if (s.startsWith("v2|")) return s;
-  return "v2|male|side|t2|h1|none|smile|pants";
+  const s = String(raw || "").trim().slice(0, 180);
+  if (/^v[23]\|[A-Za-z0-9_|-]+$/.test(s)) return s;
+  return DEFAULT_AVATAR_SPEC;
 }
 
 // ============================================================================
-// MULTI-SUBJECT STARTER TEMPLATE BANK (SERVER-ONLY KEYS, SHARED TEMPLATES)
+// STARTER TEMPLATE (THE ONLY SHARED SEED): 1 UNIVERSAL 5-QUESTION INTRO QUIZ
+// Every teacher starts with an empty "Kuis Saya" bank plus this single example.
+// Legacy subject banks (Premiere/Literasi/STS/SAS) are filtered out of cloud snapshots.
 // ============================================================================
+const STARTER_TEMPLATE_ID = "tpl_starter_5soal";
+const LEGACY_TEMPLATE_IDS = new Set([
+  "tpl_pav_premiere",
+  "tpl_umum_literasi",
+  "tpl_pav_s2_sts_ilm",
+  "tpl_pav_s2_sas_shortmovie",
+  "tpl_pav_s3_sts_tvc",
+  "tpl_pav_s3_sas_doc"
+]);
+
+function isLegacySeedQuiz(q) {
+  if (!q || !q.id) return true;
+  if (LEGACY_TEMPLATE_IDS.has(q.id)) return true;
+  // Any other school-owned seed that is not the universal starter is legacy as well
+  return q.ownerId === "school_template" && q.id !== STARTER_TEMPLATE_ID;
+}
+
 function getSeedQuizzesPlain() {
   return [
     {
-      id: "tpl_pav_premiere",
+      id: STARTER_TEMPLATE_ID,
       ownerId: "school_template",
-      ownerName: "Template Sekolah",
+      ownerName: "RuangKuis",
       isPublicTemplate: true,
-      title: "Editing Audio & Video: Pra-Produksi & Premiere Pro",
-      subjectKey: "editing_audio_video",
-      subjectLabel: "Editing Audio & Video",
-      gradeLevel: "XI DKV",
-      kkm: 75,
-      description: "Contoh kuis pilihan ganda 5 opsi (A-E) untuk manajemen proyek, shortcut Rough Cut, dan tata suara.",
-      createdAt: "2026-12-08T01:00:00.000Z",
-      updatedAt: "2026-12-08T01:00:00.000Z",
+      title: "Contoh Kuis Pengenalan (5 Soal Mudah)",
+      subjectKey: "pengetahuan_umum",
+      subjectLabel: "Pengetahuan Umum",
+      gradeLevel: "Semua Kelas",
+      kkm: 60,
+      description: "5 soal ringan sehari-hari untuk mencoba alur ruang tunggu, feedback Benar/Salah, nilai akhir, dan Bukti Nilai.",
+      createdAt: "2026-12-14T00:00:00.000Z",
+      updatedAt: "2026-12-14T00:00:00.000Z",
       questions: [
         {
-          id: "q_pav_1",
+          id: "q_start_1",
           type: "mcq",
-          prompt: "Mengapa layar monitor Premiere Pro berubah merah bertuliskan MEDIA OFFLINE ketika file .prproj dibuka tanpa flashdisk tempat video aslinya disimpan?",
-          options: [
-            "Premiere Pro hanya menyimpan alamat tautan lokasi file asli, bukan menggandakan isi video ke dalam file .prproj",
-            "Resolusi video dari flashdisk terlalu besar untuk kartu grafis komputer laboratorium",
-            "Efek Lumetri Color otomatis mengunci file video dari penyimpanan eksternal",
-            "Format sequence Timeline berubah sendiri menjadi 60 frame per second",
-            "Driver audio tidak mendukung format video MP4 dari penyimpanan portabel"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 30,
+          prompt: "Ada berapa hari dalam satu minggu?",
+          options: ["5 hari", "6 hari", "7 hari", "8 hari"],
+          correctIndex: 2,
+          timeLimitSec: 20,
           points: 1000,
-          explanation: "File .prproj hanya mencatat alamat path file mentah. Semua aset wajib disalin ke folder proyek lokal sebelum diimpor."
+          explanation: "Senin sampai Minggu berjumlah 7 hari."
         },
         {
-          id: "q_pav_2",
+          id: "q_start_2",
           type: "mcq",
-          prompt: "Pada Source Monitor Premiere Pro, pasangan shortcut untuk menandai titik masuk dan titik keluar klip sebelum diturunkan ke Timeline adalah...",
-          options: [
-            "I (Mark In) dan O (Mark Out)",
-            "Q (Ripple Trim Previous) dan W (Ripple Trim Next)",
-            "C (Razor Tool) dan V (Selection Tool)",
-            "Ctrl + K dan Shift + Delete",
-            "J (Reverse) dan L (Forward)"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Tombol I menandai titik masuk (Mark In) dan tombol O menandai titik keluar (Mark Out)."
-        },
-        {
-          id: "q_pav_3",
-          type: "mcq",
-          prompt: "Teknik mengecilkan volume musik latar secara halus menggunakan keyframe tepat saat narator berbicara agar vokal terdengar jelas disebut...",
-          options: [
-            "Audio Ducking",
-            "Audio Clipping",
-            "Ultra Keying",
-            "Time Remapping",
-            "Color Grading"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Audio Ducking menurunkan musik latar saat dialog masuk sehingga narasi tidak tenggelam."
-        },
-        {
-          id: "q_pav_4",
-          type: "mcq",
-          prompt: "Plakat identitas berisi nama dan jabatan narasumber yang muncul di sepertiga bawah layar berita televisi disebut...",
-          options: [
-            "Lower Third",
-            "Running Text",
-            "Packshot Akhir",
-            "Adjustment Layer",
-            "Color Matte"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Lower Third berada pada area Title Safe sepertiga bawah layar."
-        },
-        {
-          id: "q_pav_5",
-          type: "mcq",
-          prompt: "Dalam standar 5 subfolder produksi di Drive Data (01. Footage, 02. Audio, 03. Graphics, 04. Project, 05. Export), subfolder khusus untuk file .prproj adalah...",
-          options: [
-            "04. Project",
-            "01. Footage",
-            "02. Audio",
-            "03. Graphics",
-            "05. Export"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Subfolder 04. Project menyimpan file proyek, sedangkan hasil render disimpan di 05. Export."
-        }
-      ]
-    },
-    {
-      id: "tpl_umum_literasi",
-      ownerId: "school_template",
-      ownerName: "Template Sekolah",
-      isPublicTemplate: true,
-      title: "Template Kuis Umum: Informatika & Literasi Digital",
-      subjectKey: "informatika",
-      subjectLabel: "Informatika",
-      gradeLevel: "X Semua Jurusan",
-      kkm: 75,
-      description: "Contoh template kuis lintas jurusan (bisa disalin, diubah mapelnya, atau ditambah soal dari Word .docx).",
-      createdAt: "2026-12-08T01:15:00.000Z",
-      updatedAt: "2026-12-08T01:15:00.000Z",
-      questions: [
-        {
-          id: "q_inf_1",
-          type: "mcq",
-          prompt: "Protokol standar yang mengenkripsi komunikasi antara peramban web dan server agar data formulir lebih aman dikirim melalui internet adalah...",
-          options: [
-            "HTTPS (Hypertext Transfer Protocol Secure)",
-            "FTP (File Transfer Protocol)",
-            "TELNET",
-            "HTTP tanpa TLS"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "HTTPS menambahkan lapisan enkripsi TLS/SSL di atas HTTP."
-        },
-        {
-          id: "q_inf_2",
-          type: "mcq",
-          prompt: "Saat membuat kata sandi untuk akun sekolah atau email pribadi, praktik keamanan yang paling kuat adalah...",
-          options: [
-            "Menggunakan kombinasi huruf besar, huruf kecil, angka, dan simbol yang unik untuk setiap layanan",
-            "Menggunakan tanggal lahir sendiri agar mudah diingat",
-            "Menggunakan kata sandi yang sama di seluruh aplikasi",
-            "Menulis kata sandi pada bio profil media sosial"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "Kata sandi unik yang panjang dan kompleks mencegah peretasan berantai antar akun."
-        },
-        {
-          id: "q_inf_3",
-          type: "mcq",
-          prompt: "Pada aplikasi pengolah angka (spreadsheet), fungsi yang digunakan untuk menghitung rata-rata nilai dari sel B2 sampai B30 adalah...",
-          options: [
-            "=AVERAGE(B2:B30)",
-            "=SUM(B2:B30)",
-            "=COUNT(B2:B30)",
-            "=MAX(B2:B30)"
-          ],
-          correctIndex: 0,
-          timeLimitSec: 25,
-          points: 1000,
-          explanation: "AVERAGE menghitung nilai rata-rata aritmetika pada rentang sel yang dipilih."
-        },
-        {
-          id: "q_inf_4",
-          type: "tf",
-          prompt: "Benar atau Salah: Verifikasi dua langkah (2FA) membantu melindungi akun meskipun kata sandi utama diketahui orang lain.",
-          options: ["Benar", "Salah"],
+          prompt: "Matahari terbit dari arah...",
+          options: ["Timur", "Barat", "Utara", "Selatan"],
           correctIndex: 0,
           timeLimitSec: 20,
           points: 1000,
-          explanation: "2FA membutuhkan faktor kedua (kode OTP atau kunci keamanan) selain kata sandi."
+          explanation: "Matahari terbit di timur dan terbenam di barat."
+        },
+        {
+          id: "q_start_3",
+          type: "mcq",
+          prompt: "Hasil dari 5 + 3 adalah...",
+          options: ["7", "8", "9", "53"],
+          correctIndex: 1,
+          timeLimitSec: 20,
+          points: 1000,
+          explanation: "5 ditambah 3 sama dengan 8."
+        },
+        {
+          id: "q_start_4",
+          type: "mcq",
+          prompt: "Warna bendera Indonesia adalah...",
+          options: ["Biru dan putih", "Merah dan kuning", "Hijau dan putih", "Merah dan putih"],
+          correctIndex: 3,
+          timeLimitSec: 20,
+          points: 1000,
+          explanation: "Sang Saka Merah Putih adalah bendera Indonesia."
+        },
+        {
+          id: "q_start_5",
+          type: "tf",
+          prompt: "Benar atau Salah: Ikan bernapas menggunakan insang.",
+          options: ["Benar", "Salah"],
+          correctIndex: 0,
+          timeLimitSec: 15,
+          points: 1000,
+          explanation: "Ikan mengambil oksigen dari air melalui insang."
         }
       ]
-    },
-    /* === SEM2_SEM3_TEMPLATES_START === */
-    {"id": "tpl_pav_s2_sts_ilm", "ownerId": "school_template", "ownerName": "Template Sekolah", "isPublicTemplate": true, "title": "Pra-STS Semester 2: Shooting Profesional & Produksi ILM Proper", "subjectKey": "editing_audio_video", "subjectLabel": "Editing Audio & Video", "gradeLevel": "XI DKV", "kkm": 75, "description": "20 soal pilihan ganda 5 opsi (A–E) persiapan STS Semester 2: standar set iklan komersial profesional, cahaya lapangan, B-Roll, Ultra Key, Audio Ducking, Safe Margins, Lumetri Color & Master Export H.264.", "createdAt": "2026-12-13T07:00:00.000Z", "updatedAt": "2026-12-13T07:00:00.000Z", "questions": [{"id": "s2sts_01", "type": "mcq", "prompt": "Mengapa DOP wajib mengaktifkan AE/AF Lock pada layar HP/kamera sebelum mulai merekam adegan ILM di area sekolah?", "options": ["Agar eksposur cahaya dan titik fokus terkunci stabil dan tidak berubah-ubah saat talent bergerak", "Supaya orientasi layar otomatis berubah menjadi vertikal 9:16", "Untuk menghilangkan suara bising angin secara otomatis saat merekam", "Agar frame rate naik dari 30 fps menjadi 120 fps", "Untuk menambahkan efek vignette gelap di pinggir layar"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "AE/AF Lock mencegah perubahan kecerahan dan pencarian fokus berulang (focus hunting) selama pengambilan gambar."}, {"id": "s2sts_02", "type": "mcq", "prompt": "Dalam standar set produksi iklan komersial bergaya sinematik/otomotif, pemanfaatan koridor panjang atau garis lapangan sekolah yang mengarahkan mata penonton ke subjek disebut...", "options": ["Leading Lines", "Audio Clipping", "Running Text", "Color Matte", "Jump Cut"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Leading Lines menciptakan kedalaman ruang (depth) dan mengarahkan pandangan langsung ke tokoh utama."}, {"id": "s2sts_03", "type": "mcq", "prompt": "Saat syuting di ruang kelas siang hari, penempatan talent yang menghasilkan pencahayaan paling lembut dan bersih seperti standar iklan beauty/lifestyle adalah...", "options": ["Talent menghadap 45° ke jendela kelas ditambah karton putih A3 sebagai reflektor di sisi gelap pipi", "Talent membelakangi jendela terang agar wajah menjadi siluet gelap", "Talent berdiri tepat di bawah lampu neon tengah kelas yang berkedip", "Talent berdiri di lapangan terbuka tepat pukul 12.00 siang menghadap matahari", "Talent merekam di ruangan gelap total hanya dengan flash HP lurus ke mata"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Cahaya jendela 45° (side-light) menghasilkan dimensi lembut, dan karton putih berfungsi sebagai fill reflector gratis."}, {"id": "s2sts_04", "type": "mcq", "prompt": "Teknik 'Overlap Action' yang sering dipakai pada iklan komersial dinamis dilakukan di lapangan dengan cara...", "options": ["Merekam gerakan aksi yang sama secara penuh pada dua ukuran shot berbeda (misal Medium Shot lalu Close-Up) agar mulus saat dipotong", "Memutar dua lagu latar secara bersamaan pada volume penuh", "Membiarkan dua aktor berbicara saling menimpa kalimatnya", "Merekam seluruh iklan hanya dalam satu kali take tanpa berhenti", "Menumpuk teks judul di atas wajah narator"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Overlap Action memungkinkan editor melakukan cutting on action secara mulus dari Medium Shot ke Close-Up."}, {"id": "s2sts_05", "type": "mcq", "prompt": "Urutan protokol aba-aba set profesional yang benar sebelum merekam adegan bersama kru kelompok adalah...", "options": ["Quiet on set → Sound speed → Camera rolling → Slate Clap → 2 detik hening → Action → Tahan 2 detik → Cut", "Action → Camera rolling → Sound speed → Cut → Clap", "Cut → Action → Quiet on set → Camera rolling", "Clap → Cut → Sound speed → Action", "Langsung tekan REC sambil mengobrol lalu langsung mematikan kamera saat kata terakhir"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Protokol set yang disiplin memastikan audio-video sinkron lewat Clap dan memberi pre-roll serta post-roll aman."}, {"id": "s2sts_06", "type": "mcq", "prompt": "Apa fungsi utama melakukan '1× Gladi Resik (Rehearsal)' tanpa merekam sebelum take pertama saat mengarahkan talent remaja/pelajar di set?", "options": ["Membuat talent rileks, melancarkan dialog/blocking, dan mengecek pantulan cahaya/latar sebelum memori habis oleh take gagal", "Menghabiskan sisa waktu praktik di lapangan", "Membuat aktor menghafal shortcut keyboard Premiere Pro", "Menggantikan kebutuhan membuat Storyboard", "Mengunci format file menjadi AVI"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Gladi resik mengurangi kekakuan akting pelajar dan langsung memperlihatkan potensi gangguan latar atau cahaya."}, {"id": "s2sts_07", "type": "mcq", "prompt": "Dalam komposisi Rule of Thirds (Grid 3×3) untuk format Landscape 16:9, posisi garis mata subjek dan ruang kosong arah tatapan (Looking Room) yang ideal adalah...", "options": ["Garis mata berada di garis sepertiga atas dan ruang kosong berada di arah subjek memandang", "Kepala berada di garis paling bawah layar dengan headroom 60% ruang kosong di atas kepala", "Mata subjek terpotong di tepi atas layar", "Subjek menempel di tepi kanan sambil menatap ke tembok kanan yang sempit", "Wajah subjek wajib selalu berada di sudut kiri bawah"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Menempatkan mata di garis sepertiga atas dan memberi Looking Room menciptakan komposisi seimbang dan nyaman dilihat."}, {"id": "s2sts_08", "type": "mcq", "prompt": "Mengapa dalam sesi syuting B-Roll (Minggu 02) setiap klip dianjurkan direkam stabil minimal 6 detik meski di editing hanya dipakai 3–4 detik?", "options": ["Untuk menyediakan margin awal dan akhir (handles) bebas goyangan tombol REC agar editor leluasa memotong dan memberi transisi", "Karena Adobe Premiere Pro tidak bisa mengimpor video di bawah 6 detik", "Agar ukuran penyimpanan cepat penuh", "Supaya durasi ILM bisa diperpanjang menjadi 10 menit", "Karena kamera HP otomatis menghapus klip pendek"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Handles awal dan akhir mencegah masuknya getaran tangan saat menekan/melepas tombol rekam ke dalam timeline."}, {"id": "s2sts_09", "type": "mcq", "prompt": "Apa tujuan merekam 30 detik keheningan ruangan ('Room Tone') sebelum kru meninggalkan lokasi syuting?", "options": ["Menambal celah potongan audio dialog/VO agar transisi suara ruangan tetap alami tanpa jeda mati sunyi yang aneh", "Sebagai musik latar penutup layar Slogan CTA", "Untuk menguji daya tahan baterai mikrofon", "Untuk menghilangkan kebutuhan efek DeNoise selamanya", "Sebagai pengganti tepukan Slate Clap"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Room Tone menyatukan lantai suara (noise floor) pada celah potongan dialog di Timeline."}, {"id": "s2sts_10", "type": "mcq", "prompt": "Posisi mikrofon terbaik saat merekam Voice Over (VO) narator ILM di ruangan tenang sekolah agar bebas bunyi letupan huruf 'P' dan 'B' (plosive) adalah...", "options": ["Jarak sekitar 15–20 cm dengan posisi mikrofon sedikit menyamping 45° dari bibir dan kipas angin/AC dimatikan", "Menempel langsung menyentuh bibir sambil menyalakan kipas angin", "Diletakkan di ujung meja berjarak 3 meter dari pembicara", "Direkam di pinggir jalan raya saat jam pulang sekolah", "Ditutup bantal tebal hingga suara pembicara tidak terdengar"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Sudut 45° menghindari hembusan udara langsung ke kapsul mikrofon sehingga vokal terdengar bersih alami."}, {"id": "s2sts_11", "type": "mcq", "prompt": "Saat memasukkan potongan B-Roll dari Source Monitor ke Track V2 di atas suara narator (A1), mengapa editor disarankan menarik ikon 'Drag Video Only'?", "options": ["Agar suara bising bawaan rekaman B-Roll tidak ikut turun menimpa atau mengotori vokal narator di Track A1", "Supaya gambar B-Roll otomatis berubah warna menjadi hitam putih", "Agar durasi klip B-Roll memanjang dua kali lipat", "Karena Track V2 hanya bisa menerima file gambar JPG", "Untuk mengunci efek Ultra Key secara otomatis"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Drag Video Only hanya menurunkan jalur video klip sehingga Track A1 tetap bersih untuk dialog/VO."}, {"id": "s2sts_12", "type": "mcq", "prompt": "Efek bawaan Premiere Pro yang dipakai untuk menghapus latar kain hijau (Chroma Keying) secara presisi adalah...", "options": ["Ultra Key", "DeNoise", "Audio Gain", "Gaussian Blur", "Parametric EQ"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Ultra Key memiliki pipet Key Color, Matte Generation, Matte Cleanup, dan Spill Suppression untuk green screen bersih."}, {"id": "s2sts_13", "type": "mcq", "prompt": "Untuk memeriksa apakah hasil penghapusan layar hijau pada efek Ultra Key sudah bersih total tanpa bercak abu-abu di latar, mode Output diubah sementara menjadi...", "options": ["Alpha Channel", "Composite", "Audio Meter", "Vectorscope", "Safe Margins"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Mode Alpha Channel menampilkan area transparan sebagai hitam pekat dan subjek solid sebagai putih bersih."}, {"id": "s2sts_14", "type": "mcq", "prompt": "Pada pemisahan 3 jalur audio ILM (A1 Vokal, A2 SFX, A3 Musik Latar), target puncak volume ideal untuk Track A1 (VO Narator) dan level musik A3 saat Audio Ducking adalah...", "options": ["A1 di -6 dB s.d. -3 dB dan A3 diturunkan ke sekitar -24 dB saat narator berbicara", "A1 di -30 dB dan A3 di 0 dB penuh", "A1 dan A3 sama-sama dinaikkan ke +6 dB (lampu merah)", "A1 dimatikan dan A2 dinaikkan ke 0 dB", "Semua jalur audio digabung ke dalam Track A1"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Vokal di -6 s.d. -3 dB terdengar lantang bebas clipping sementara musik menunduk di -24 dB menjaga keterjelasan pesan."}, {"id": "s2sts_15", "type": "mcq", "prompt": "Batas aman slider Amount pada efek DeNoise Premiere Pro agar dengung ruangan berkurang namun suara narator tetap alami (tidak seperti robot) adalah...", "options": ["20% – 35%", "90% – 100%", "0% (mati)", "75% – 95%", "150%"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Nilai DeNoise 20%–35% membersihkan noise tanpa memotong frekuensi alami vokal manusia."}, {"id": "s2sts_16", "type": "mcq", "prompt": "Pada panduan Safe Margins di Program Monitor Premiere Pro, kotak garis bagian dalam yang wajib ditempati seluruh teks Fakta Isu, Lower Third, dan Slogan CTA disebut...", "options": ["Title Safe (80%)", "Action Safe (90%)", "Crop Box (50%)", "Vignette Border (100%)", "Alpha Matte"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Title Safe (80%) menjamin teks tidak terpotong oleh tepi layar TV maupun ikon antarmuka ponsel."}, {"id": "s2sts_17", "type": "mcq", "prompt": "Perbedaan utama antara tahap Color Correction dan Color Grading pada proyek ILM adalah...", "options": ["Color Correction menormalkan/menyamakan eksposur dan keseimbangan warna antar-klip; Color Grading membentuk suasana emosi cerita", "Color Correction khusus untuk audio; Color Grading khusus untuk font teks", "Color Correction hanya dilakukan di HP; Color Grading dilakukan sebelum syuting", "Color Correction membuat video hitam putih; Color Grading mengekspor MP4", "Keduanya adalah istilah lain dari Audio Ducking"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Correction memastikan semua klip seragam normal terlebih dahulu sebelum Grading membangun mood visual."}, {"id": "s2sts_18", "type": "mcq", "prompt": "Mengapa pewarnaan mood Babak Masalah (dingin/pucat) vs Babak Solusi (hangat/cerah) pada ILM lebih efektif dipasang pada Adjustment Layer di Track teratas (V5)?", "options": ["Satu lapisan Adjustment Layer langsung mewarnai seluruh klip di bawahnya secara seragam dan mudah diberi transisi Cross Dissolve antar-babak", "Adjustment Layer otomatis menaikkan resolusi video dari 720p ke 8K", "Premiere Pro melarang pemasangan Lumetri Color pada klip biasa", "Adjustment Layer menghapus semua celah hitam (black gap) di timeline", "Adjustment Layer hanya berfungsi untuk menambah musik latar"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Adjustment Layer bertindak sebagai kaca filter menyeluruh sehingga grading cepat, konsisten, dan non-destruktif."}, {"id": "s2sts_19", "type": "mcq", "prompt": "Pengaturan standar Master Export video ILM Full HD (1920×1080) siap tayang pada jendela Export Media (Ctrl + M) Premiere Pro adalah...", "options": ["Format: H.264 • Preset: Match Source - High Bitrate • Source Range: Sequence In/Out (.mp4)", "Format: MP3 • Preset: Audio Only (.mp3)", "Format: PNG Sequence • Preset: Thumbnail (.png)", "Format: GIF Animated • Resolusi 320×240", "Format: QuickTime Uncompressed 40 GB tanpa audio"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "H.264 (.mp4) dengan Match Source - High Bitrate menghasilkan kualitas Full HD tajam dengan ukuran file efisien."}, {"id": "s2sts_20", "type": "mcq", "prompt": "Manakah yang termasuk bagian dari Audit 5 Titik Quality Control (QC) wajib sebelum mengumpulkan Master Video STS ILM?", "options": ["Cek durasi 45–60 detik, nol Black Frame, vokal -6 dB & BGM Ducking -24 dB, teks aman Safe Margins bebas typo, serta warna seragam & credit kru lengkap", "Langsung mengunggah file .prproj mentah tanpa diekspor menjadi .mp4", "Menghapus seluruh audio latar belakang agar ukuran file kecil", "Membiarkan celah hitam 2 detik di tengah video sebagai jeda", "Mengumpulkan video tanpa menonton hasil akhirnya terlebih dahulu"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "QC 5 titik memastikan setiap kesalahan teknis tertangkap dan diperbaiki sebelum video diserahkan untuk penilaian."}]},
-    {"id": "tpl_pav_s2_sas_shortmovie", "ownerId": "school_template", "ownerName": "Template Sekolah", "isPublicTemplate": true, "title": "Pra-SAS Semester 2: Produksi & Editing Short Movie 3 Menit", "subjectKey": "editing_audio_video", "subjectLabel": "Editing Audio & Video", "gradeLevel": "XI DKV", "kkm": 75, "description": "20 soal pilihan ganda 5 opsi (A–E) persiapan SAS Semester 2: Struktur 3 Babak, Floor Plan & 180-Degree Rule, Master/OTS Coverage, Insert Shot, Wild Foley, Sync Audio, J-Cut/L-Cut, Sound Design 5 Track, Lumetri Scopes & Rolling End Credits.", "createdAt": "2026-12-13T07:05:00.000Z", "updatedAt": "2026-12-13T07:05:00.000Z", "questions": [{"id": "s2sas_01", "type": "mcq", "prompt": "Proporsi pembagian Struktur 3 Babak yang ideal untuk Short Movie berdurasi 3 menit (180 detik) adalah...", "options": ["Babak 1 Setup ±45 detik — Babak 2 Konflik/Eskalasi ±90 detik — Babak 3 Klimaks & Resolusi ±45 detik", "Opening Credit 120 detik — Cerita 30 detik — End Credit 30 detik", "Setup 150 detik — Konflik 15 detik — Resolusi 15 detik", "Hanya berisi perkenalan tokoh selama 3 menit tanpa konflik", "Konflik 10 detik — Bloopers di balik layar 170 detik"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Rasio 25%–50%–25% menjaga struktur 3 babak terasa utuh, padat, dan memuaskan dalam 3 menit."}, {"id": "s2sas_02", "type": "mcq", "prompt": "Apa akibat visual jika kameramen melanggar aturan '180-Degree Rule' (menyeberangi Garis Aksi imajiner) saat merekam adegan dialog dua orang?", "options": ["Arah pandang kedua tokoh tampak tertukar atau menghadap arah yang sama sehingga penonton bingung orientasi ruang", "Audio dialog otomatis terbalik ke belakang", "Warna video berubah menjadi terlalu biru", "Resolusi kamera turun dari 1080p menjadi 480p", "Klip video tidak dapat dimasukkan ke Timeline Premiere Pro"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Menjaga semua posisi kamera di satu sisi Garis Aksi memastikan Aktor A dan B terlihat saling bertatapan saat dipotong."}, {"id": "s2sas_03", "type": "mcq", "prompt": "Denah tampak atas (bird's-eye view) yang memetakan posisi aktor, jendela cahaya, Garis Aksi 180°, dan titik peletakan kamera sebelum syuting disebut...", "options": ["Floor Plan", "Waveform", "Lower Third", "Running Text", "Timecode"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Floor Plan mempercepat setup kamera di lokasi dan mencegah pelanggaran 180-Degree Rule."}, {"id": "s2sas_04", "type": "mcq", "prompt": "Dalam strategi pengambilan gambar dialog film ('Coverage'), urutan shot yang paling efisien di satu lokasi adalah...", "options": ["Master Shot utuh → Over-the-Shoulder (OTS) A & B → Close-Up Emosi & Insert Shot", "Close-Up mata dulu → End Credit → baru mencari lokasi Master Shot", "Merekam hanya dengan 1 sudut Wide statis dari awal sampai akhir film", "Mengambil Insert Shot saja tanpa memperlihatkan aktor", "Langsung merekam suara musik di lapangan"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Master Shot mengunci blocking dan continuity ruang terlebih dahulu sebelum diperdalam dengan OTS, Close-Up, dan Insert."}, {"id": "s2sas_05", "type": "mcq", "prompt": "Apa fungsi utama kegiatan 'Table Read' memakai stopwatch sebelum hari syuting Short Movie?", "options": ["Menguji apakah dialog terasa alami diucapkan dan memastikan estimasi durasi cerita pas di kisaran 3 menit", "Menentukan harga sewa komputer lab", "Menggantikan proses Color Grading", "Menghapus peran Sound Recordist di lapangan", "Membuat animasi teks di Essential Graphics"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Table Read menemukan dialog yang kaku serta mengontrol durasi naskah sebelum turun ke lokasi."}, {"id": "s2sas_06", "type": "mcq", "prompt": "Jika pada Master Shot Aktor A berada di kiri layar menghadap ke kanan, maka pada shot Over-the-Shoulder (OTS) dan Close-Up Aktor A wajib...", "options": ["Tetap menghadap ke kanan layar dengan Looking Room di sebelah kanan (Eyeline Match)", "Berbalik menghadap ke kiri layar", "Menatap lurus ke tengah lensa kamera", "Membelakangi kamera sepenuhnya", "Berpindah duduk ke sisi kanan bingkai"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Eyeline Match menjaga kesinambungan arah pandang sehingga potongan antar-tokoh terasa saling berhadapan."}, {"id": "s2sas_07", "type": "mcq", "prompt": "Istilah 'Circle Take' yang dicatat oleh Script / Continuity Keeper di kertas Shot List saat syuting berarti...", "options": ["Nomor take terbaik yang dilingkari di lokasi untuk menjadi pilihan utama editor saat merakit Timeline", "Gerakan kamera berputar 360 derajat mengelilingi aktor", "Take yang rusak karena lupa menekan tombol REC", "Efek lingkaran Vignette pada Lumetri Color", "Rekaman suara bel sekolah di koridor"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Circle Take menghemat waktu editor saat menyortir puluhan file mentah di Lab Premiere Pro."}, {"id": "s2sas_08", "type": "mcq", "prompt": "Mengapa pengambilan 'Reaction Shot' (Close-Up wajah tokoh yang sedang diam mendengarkan) sangat penting dalam Short Movie 3 menit?", "options": ["Memperlihatkan dampak emosional dialog pada lawan bicara dan memungkinkan penerapan teknik L-Cut yang menyentuh", "Sekadar menambah jumlah file di folder 01_Footage", "Agar aktor tidak perlu menghafal dialog sama sekali", "Untuk menyembunyikan suara musik latar", "Karena kamera tidak boleh merekam orang yang sedang berbicara"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Reaksi wajah pendengar sering kali membawa bobot emosi lebih besar daripada sekadar melihat mulut pembicara."}, {"id": "s2sas_09", "type": "mcq", "prompt": "Shot detail jarak dekat pada benda atau aksi kecil (seperti tangan gemetar, jam dinding, pintu terbuka, catatan kertas) yang menyelamatkan editor dari Jump Cut disebut...", "options": ["Insert Shot", "Establishing Shot", "Aerial Shot", "Extreme Wide Shot", "Silhouette Shot"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Insert Shot memperkuat narasi visual sekaligus menutupi potongan lompat (jump cut) secara halus."}, {"id": "s2sas_10", "type": "mcq", "prompt": "Rekaman efek suara asli di lokasi tanpa dialog (langkah sepatu di koridor, daun pintu ditutup, kursi digeser) sebelum kru bubar disebut...", "options": ["Wild Foley / Wild Sound", "Audio Ducking", "Comparison View", "Alpha Channel", "Auto Reframe"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Wild Foley memberi tekstur suara autentik yang sinkron dengan lokasi nyata film pendek."}, {"id": "s2sas_11", "type": "mcq", "prompt": "Cara tercepat menyinkronkan klip video kamera utama (V1/A1) dengan rekaman audio bersih HP kedua (A2) menggunakan tepukan Slate Clap di Premiere Pro adalah...", "options": ["Blok klip video dan audio eksternal → Klik Kanan → Synchronize → pilih Audio (atau sejajarkan puncak spike Clap) → Ctrl + L", "Memasang efek Ultra Key pada klip audio", "Mengubah kecepatan video menjadi 200%", "Menghapus track V1 dan hanya menyisakan audio", "Menekan tombol Ctrl + M untuk ekspor dulu"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Fitur Synchronize berbasis Audio (atau penyelarasan manual clap spike) menyatukan gambar dan suara eksternal secara presisi."}, {"id": "s2sas_12", "type": "mcq", "prompt": "Prinsip 'Cutting on Action' (memotong pergantian shot tepat di tengah gerakan aktor) membuat hasil editing terasa mulus karena...", "options": ["Perhatian mata penonton mengikuti arah gerakan subjek sehingga perpindahan ukuran shot terasa alami dan tak menyentak", "Gerakan aktor otomatis menjadi slow motion", "Ukuran file ekspor berkurang drastis", "Suara bising latar belakang langsung hilang", "Warna kedua kamera otomatis menjadi sama"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Cutting on action memanfaatkan kontinuitas gerak untuk menyamarkan sambungan edit (invisible cut)."}, {"id": "s2sas_13", "type": "mcq", "prompt": "Perbedaan tepat antara teknik 'J-Cut' dan 'L-Cut' di Timeline Premiere Pro adalah...", "options": ["J-Cut memasukkan audio adegan berikutnya lebih dulu sebelum gambarnya berubah; L-Cut meneruskan audio sebelumnya ke atas gambar berikutnya (Reaction Shot)", "J-Cut khusus untuk teks judul; L-Cut khusus untuk logo penutup", "J-Cut mempercepat klip; L-Cut memperlambat klip", "J-Cut memotong sisi kiri Playhead; L-Cut memotong sisi kanan Playhead", "J-Cut dan L-Cut hanya tersedia di After Effects"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "J-Cut (pre-lap audio) dan L-Cut (post-lap audio) menghilangkan kesan dialog kaku 'ping-pong'."}, {"id": "s2sas_14", "type": "mcq", "prompt": "Shortcut yang ditahan saat menggeser ujung klip audio SAJA tanpa menggeser klip videonya (meski masih ter-link) untuk membentuk J-Cut atau L-Cut di Premiere Pro adalah...", "options": ["Tombol Alt (Option di Mac) + Drag tepi klip audio", "Tombol Shift + Delete", "Tombol Ctrl + N", "Tombol Capslock + Spasi", "Tombol F9"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Menahan Alt memungkinkan penyesuaian independen pada bagian audio atau video klip yang ter-link."}, {"id": "s2sas_15", "type": "mcq", "prompt": "Fungsi memasang audio crossfade 'Constant Power' (Ctrl + Shift + D) berdurasi 4–6 frame di sambungan antar-klip dialog adalah...", "options": ["Menghilangkan bunyi 'klik/pop' kasar dan menghaluskan perpindahan lantai suara antar-potongan", "Menaikkan volume dialog hingga +12 dB", "Mengubah dialog menjadi efek gema stadion", "Menghapus seluruh trek musik di Track A5", "Mengunci durasi film menjadi tepat 1 menit"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Constant Power mencegah suara patah mendadak pada sambungan potongan dialog."}, {"id": "s2sas_16", "type": "mcq", "prompt": "Dalam tata suara film pendek 5 lapisan (A1–A5), fungsi meletakkan 'Silence Moment' (menghentikan musik sejenak 1–2 detik tepat sebelum puncak klimaks) adalah...", "options": ["Membangun kontras ketegangan dramatis sehingga perhatian penonton terkunci penuh pada dialog/ekspresi klimaks", "Karena file musiknya lupa diperpanjang", "Untuk menghemat kapasitas harddisk lab", "Supaya penonton mengira videonya rusak", "Untuk menghapus suara Foley langkah kaki"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Dinamika suara dan keheningan strategis jauh lebih menyentuh daripada memutar musik datar non-stop 3 menit."}, {"id": "s2sas_17", "type": "mcq", "prompt": "Mengapa editor film menggunakan panel 'Lumetri Scopes' (Waveform & Vectorscope) saat melakukan Shot Matching daripada hanya mengandalkan mata pada layar monitor?", "options": ["Karena tiap layar monitor/HP punya kecerahan & kalibrasi berbeda, sedangkan Scopes memberi ukuran objektif kecerahan (0–100 IRE) dan garis Skin Tone", "Karena Lumetri Scopes otomatis menulis naskah film", "Agar komputer lab tidak membutuhkan layar monitor", "Untuk menambahkan subtitle secara otomatis", "Karena fitur Color Correction tidak bisa dibuka tanpa audio"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Waveform menjaga highlight/shadow aman (0–100 IRE) dan Vectorscope memastikan warna kulit akurat di semua layar."}, {"id": "s2sas_18", "type": "mcq", "prompt": "Fitur pada panel Lumetri Color yang membelah layar Program Monitor menjadi Reference Shot (kiri) dan Current Shot (kanan) agar proses Shot Matching OTS A & OTS B cepat akurat adalah...", "options": ["Comparison View", "Razor View", "Safe Margins", "Audio Track Mixer", "Source Monitor"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Comparison View menampilkan dua shot berdampingan langsung untuk pencocokan warna dan eksposur presisi."}, {"id": "s2sas_19", "type": "mcq", "prompt": "Cara tercepat membuat Rolling End Credits (daftar kru & pemeran bergulir naik halus dari bawah ke atas seperti bioskop) di Essential Graphics Premiere Pro adalah...", "options": ["Mengetik seluruh daftar kredit dalam satu layer teks lalu mencentang opsi 'Roll' pada pengaturan Essential Graphics", "Membuat 40 layer teks terpisah dan menaruh keyframe Position satu per satu", "Memasang efek Ultra Key pada latar hitam", "Menggunakan tombol Q dan W berulang kali", "Mengimpor file Excel langsung ke Timeline"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Opsi 'Roll' otomatis menganimasikan guliran kredit; kecepatannya diatur cukup dengan memanjangkan/memendekkan durasi klip teks."}, {"id": "s2sas_20", "type": "mcq", "prompt": "Jika kecepatan gulir Rolling End Credits terasa terlalu cepat sehingga nama kru sulit dibaca saat Screening SAS, perbaikan paling tepat di Timeline adalah...", "options": ["Memanjangkan durasi klip grafis End Credits di Timeline (misal dari 8 detik menjadi 18 detik)", "Memotong setengah nama anggota kelompok agar teks lebih pendek", "Menaikkan volume musik penutup ke 0 dB", "Mengubah resolusi Sequence menjadi 480p", "Menghapus efek Fade-Out di akhir film"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Pada teks berfitur Roll, durasi klip yang lebih panjang secara otomatis memperlambat laju guliran agar nyaman dibaca."}]},
-    {"id": "tpl_pav_s3_sts_tvc", "ownerId": "school_template", "ownerName": "Template Sekolah", "isPublicTemplate": true, "title": "Pra-STS Semester 3: Produksi TVC Komersial & Speed Ramping", "subjectKey": "editing_audio_video", "subjectLabel": "Editing Audio & Video", "gradeLevel": "XII DKV", "kkm": 75, "description": "15 soal pilihan ganda 5 opsi (A–E) persiapan STS Semester 3: Creative Brief, Hero Product 60fps, Label Out, Speed Ramping Time Remapping, Optical Flow, Sensory Foley, HSL Secondary Color Pop & Auto Reframe 16:9 + 9:16.", "createdAt": "2026-12-13T07:10:00.000Z", "updatedAt": "2026-12-13T07:10:00.000Z", "questions": [{"id": "s3sts_01", "type": "mcq", "prompt": "Mengapa bagian 3 detik pertama ('Visual Hook') pada iklan komersial 30–45 detik sangat krusial?", "options": ["Menahan perhatian penonton agar tidak skip dan langsung memicu rasa ingin tahu terhadap produk", "Untuk menampilkan daftar nama kru produksi lengkap", "Sebagai layar hitam jeda sebelum video mulai", "Untuk menurunkan kualitas resolusi gambar", "Agar durasi iklan bisa mencapai 10 menit"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Audiens digital memutuskan bertahan atau melewati iklan dalam 3 detik pertama."}, {"id": "s3sts_02", "type": "mcq", "prompt": "Tujuan merekam shot Hero Product (tuangan minuman, buka kemasan, detail tekstur) pada 60 fps adalah...", "options": ["Agar footage dapat diperlambat menjadi slow motion mulus di sequence 24/30 fps tanpa patah-patah", "Supaya file video tidak memiliki suara", "Agar orientasi layar berubah ke 1:1 persegi", "Untuk mengurangi ketajaman lensa", "Karena Premiere Pro tidak mendukung 30 fps"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "60 fps menyediakan dua kali lebih banyak frame per detik untuk slow-mo dan Speed Ramping halus."}, {"id": "s3sts_03", "type": "mcq", "prompt": "Apa arti aturan wajib 'Label Out' ketika talent memegang produk pada syuting TVC komersial?", "options": ["Logo dan nama merek kemasan selalu menghadap jelas ke kamera dan tidak tertutup jari talent", "Stiker label produk harus dilepas sebelum syuting", "Produk selalu disembunyikan di luar frame", "Kamera hanya menyorot bagian belakang kemasan", "Merek produk ditutupi efek blur"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Keterbacaan merek produk adalah prioritas mutlak dalam produksi iklan komersial."}, {"id": "s3sts_04", "type": "mcq", "prompt": "Fungsi menempatkan karton putih ('Bounce Card') di dekat depan kemasan produk saat memakai cahaya jendela samping adalah...", "options": ["Memantulkan cahaya lembut untuk menerangi label depan dan mengisi bayangan gelap secara natural", "Menghalangi cahaya agar produk menjadi gelap total", "Mengganti latar belakang menjadi warna biru", "Mempercepat frame rate kamera", "Menahan getaran suara kipas"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Bounce Card memantulkan cahaya alami sebagai fill light ekonomis yang rapi."}, {"id": "s3sts_05", "type": "mcq", "prompt": "Mengapa Packshot penutup TVC sebaiknya meletakkan produk di zona tengah aman (Center-Safe) dengan ruang kosong bersih?", "options": ["Memudahkan penempatan tagline/logo dan memastikan produk tetap utuh saat dikonversi ke format 9:16 (Reels/TikTok)", "Agar produk tampak sekecil mungkin di pojok layar", "Supaya editor tidak perlu menambahkan tagline", "Karena fitur Auto Reframe hanya bekerja pada layar hitam", "Agar durasi Packshot cukup 0,5 detik saja"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Center-Safe menjaga komposisi tetap kuat di layar lebar 16:9 maupun layar vertikal 9:16."}, {"id": "s3sts_06", "type": "mcq", "prompt": "Shortcut keyboard di Timeline Premiere Pro untuk menandai ketukan beat musik secara cepat saat lagu diputar adalah...", "options": ["Tombol M (Add Marker)", "Tombol G (Audio Gain)", "Tombol C (Razor)", "Tombol P (Pen Tool)", "Tombol V (Selection)"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Marker (M) menandai puncak hentakan beat sehingga pemotongan klip komersial presisi."}, {"id": "s3sts_07", "type": "mcq", "prompt": "Untuk membuat Speed Ramp halus (cepat 300% lalu mengerem lembut ke 50%) pada klip Premiere Pro, menu yang dipilih lewat klik kanan lencana 'fx' klip adalah...", "options": ["Time Remapping > Speed", "Motion > Rotation", "Opacity > Blend Mode", "Audio > Volume", "Lumetri > Vignette"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Time Remapping > Speed membuka kurva kecepatan langsung pada klip di Timeline."}, {"id": "s3sts_08", "type": "mcq", "prompt": "Agar perubahan kecepatan pada Time Remapping tidak patah menyentak (sudut 90°), editor harus...", "options": ["Memisahkan/menarik belahan titik keyframe menjadi lereng kurva melengkung (ramp handle)", "Menghapus seluruh keyframe kecepatan", "Menambahkan efek DeNoise 100%", "Memotong klip menjadi 20 bagian kecil", "Menurunkan volume musik ke -40 dB"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Lereng kurva ramp menciptakan akselerasi dan deselerasi mulus yang sinematik."}, {"id": "s3sts_09", "type": "mcq", "prompt": "Mode Time Interpolation yang menghasilkan gerakan slow motion paling mulus dengan menghitung piksel frame sisipan adalah...", "options": ["Optical Flow", "Frame Sampling", "Ultra Key", "Constant Power", "Safe Margins"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Optical Flow menginterpolasi gerak piksel sehingga slow-mo ekstrem tetap halus."}, {"id": "s3sts_10", "type": "mcq", "prompt": "Titik paling tepat meletakkan puncak volume efek suara 'Whoosh' saat mendampingi Speed Ramp adalah...", "options": ["Tepat pada puncak kecepatan tertinggi / titik sambungan perpindahan antar-klip", "5 detik setelah video selesai", "Di tengah layar hitam awal sebelum gambar muncul", "Berlawanan arah dengan tempo musik", "Di akhir credit title saja"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Keselarasan puncak Whoosh dengan puncak gerak cepat menguatkan sensasi energi transisi."}, {"id": "s3sts_11", "type": "mcq", "prompt": "Suara es berdenting, desis botol dibuka, atau bunyi renyah gigitan pada iklan F&B termasuk kategori...", "options": ["Sensory Foley / SFX", "Room Tone", "Running Text", "Shot Matching", "Lower Third"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Sensory Foley menggugah indra audiens sehingga produk terasa segar dan menggoda."}, {"id": "s3sts_12", "type": "mcq", "prompt": "Efek suara menanjak berdurasi 1–2 detik ('Riser') paling efektif ditempatkan pada momen...", "options": ["Menjelang kemunculan layar Packshot & tagline merek penutup untuk membangun klimaks", "Sepanjang seluruh 45 detik tanpa berhenti", "Menggantikan seluruh suara narator", "Hanya saat layar menjadi hitam kosong", "Di belakang suara kipas angin"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Riser membangun antisipasi naik sebelum klimaks visual Packshot."}, {"id": "s3sts_13", "type": "mcq", "prompt": "Tab di Lumetri Color yang dipakai editor untuk mengisolasi dan meningkatkan saturasi khusus warna kemasan produk tanpa mengubah warna kulit talent adalah...", "options": ["HSL Secondary", "Vignette", "Basic Exposure", "Safe Margins", "Audio Gain"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "HSL Secondary memungkinkan seleksi warna spesifik (Hue/Sat/Luma) secara terisolasi."}, {"id": "s3sts_14", "type": "mcq", "prompt": "Fitur bawaan Premiere Pro yang mengubah Sequence 16:9 menjadi format vertikal 9:16 sambil melacak posisi subjek secara otomatis adalah...", "options": ["Auto Reframe Sequence", "Ultra Key", "Ripple Delete", "Create Proxy", "Render and Replace"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Auto Reframe Sequence mengotomatisasi reframing ke 9:16 untuk Reels, TikTok, dan Shorts."}, {"id": "s3sts_15", "type": "mcq", "prompt": "Resolusi Full HD standar yang benar untuk paket Multi-Aspect Delivery (16:9 Landscape & 9:16 Vertical) adalah...", "options": ["1920 × 1080 px (16:9) dan 1080 × 1920 px (9:16)", "1080 × 1080 px dan 640 × 480 px", "720 × 720 px dan 1280 × 720 px", "3840 × 1080 px dan 500 × 500 px", "800 × 600 px untuk keduanya"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "1920×1080 untuk layar mendatar dan 1080×1920 untuk layar vertikal Full HD."}]},
-    {"id": "tpl_pav_s3_sas_doc", "ownerId": "school_template", "ownerName": "Template Sekolah", "isPublicTemplate": true, "title": "Pra-SAS Semester 3: Mini Dokumenter, Multicam & Showreel Portofolio", "subjectKey": "editing_audio_video", "subjectLabel": "Editing Audio & Video", "gradeLevel": "XII DKV", "kkm": 75, "description": "15 soal pilihan ganda 5 opsi (A–E) persiapan SAS Semester 3: Riset & Pertanyaan Terbuka, Setup 2 Kamera 30° Rule, Silent Nod, B-Roll Observasional, Radio Cut, Multicam Switch, Captions, Broadcast Loudness -14 LUFS & Personal Showreel.", "createdAt": "2026-12-13T07:15:00.000Z", "updatedAt": "2026-12-13T07:15:00.000Z", "questions": [{"id": "s3sas_01", "type": "mcq", "prompt": "Contoh pertanyaan terbuka (open-ended) yang paling efektif memancing cerita mendalam dari narasumber Mini Dokumenter adalah...", "options": ["'Bagaimana kisah perjuangan terberat yang Bapak lalui saat pertama merintis usaha ini?'", "'Apakah Bapak jualan setiap hari?'", "'Sudah buka dari jam 7 pagi ya Bu?'", "'Ini usaha milik sendiri kan Pak?'", "'Harganya sepuluh ribu rupiah ya?'"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Pertanyaan 'Bagaimana/Mengapa' menghasilkan cerita emosional, bukan jawaban singkat 'Ya/Tidak'."}, {"id": "s3sas_02", "type": "mcq", "prompt": "Dalam wawancara dokumenter sinematik 2 kamera, sudut perbedaan minimal antara Cam A (Medium Shot) dan Cam B (Close-Up) agar perpindahan angle terasa mulus tanpa Jump Cut adalah...", "options": ["Sekitar 30 derajat (30-Degree Rule) dengan perubahan ukuran shot yang jelas", "0 derajat dengan ukuran shot sama persis", "180 derajat saling berhadapan di belakang kepala narasumber", "Cam B diarahkan ke langit-langit ruangan", "Kamera A vertikal 9:16 dan Kamera B 16:9"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Perbedaan sudut ±30° dan ukuran shot MS vs CU memungkinkan potongan wawancara tak terasa melompat."}, {"id": "s3sas_03", "type": "mcq", "prompt": "Di manakah posisi duduk pewawancara yang ideal saat syuting wawancara dokumenter gaya off-axis?", "options": ["Tepat di samping lensa Cam A sehingga narasumber menatap pewawancara ke arah Looking Room (tidak kaku melotot ke lensa)", "Di belakang punggung narasumber", "Berdiri di ujung jalan berjarak 10 meter", "Duduk di depan lensa menutupi wajah narasumber", "Di luar ruangan menggunakan pengeras suara"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Off-axis eye-line membuat wawancara terasa intim, nyaman, dan sinematik."}, {"id": "s3sas_04", "type": "mcq", "prompt": "Apa yang dimaksud dengan etika 'Silent Nod' yang wajib dipraktikkan pewawancara saat narasumber sedang berbicara?", "options": ["Mengangguk ramah dan tersenyum tanpa mengeluarkan gumaman ('iya/he-eh') yang akan bocor mengotori rekaman audio", "Mematikan mikrofon narasumber di tengah jawaban", "Tidak melihat wajah narasumber sama sekali", "Memotong kalimat narasumber sebelum selesai", "Menggelengkan kepala saat narasumber bercerita"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Gumaman pewawancara menempel di suara narasumber dan merusak kualitas potongan Radio Cut."}, {"id": "s3sas_05", "type": "mcq", "prompt": "Pendekatan pengambilan B-Roll dokumenter secara autentik tanpa menyuruh narasumber berpose kaku ke kamera disebut gaya...", "options": ["Fly on the Wall (Observasional)", "Hard-Selling Vlog", "Selfie Monolog", "Green Screen Studio", "Stop Motion"], "correctIndex": 0, "timeLimitSec": 20, "points": 1000, "explanation": "Gaya observasional menangkap kejujuran aktivitas nyata narasumber."}, {"id": "s3sas_06", "type": "mcq", "prompt": "Apa fungsi suara aktivitas asli lokasi ('Natural Sound / Nat Sound') di pembuka dan jeda antar-babak Mini Dokumenter?", "options": ["Menghadirkan keaslian suasana ruang nyata dan memberi 'Breathing Room' agar emosi cerita meresap", "Menenggelamkan suara wawancara narasumber", "Menggantikan kebutuhan subtitle", "Memperbesar ukuran resolusi kamera", "Menghapus warna pada video"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Nat Sound membuat dokumenter terasa hidup dan autentik."}, {"id": "s3sas_07", "type": "mcq", "prompt": "Langkah paling strategis bagi editor dokumenter saat mulai mengolah wawancara mentah 15 menit menjadi cerita 3–4 menit adalah...", "options": ["Menyusun Paper Edit dan 'Radio Cut' (tulang punggung cerita audio) terlebih dahulu sebelum menutup gambar dengan B-Roll", "Langsung melakukan Color Grading pada seluruh 15 menit mentah", "Memasang efek transisi 3D setiap 2 detik", "Menaruh seluruh B-Roll secara acak lalu membuang suara wawancara", "Mempercepat wawancara 400% agar selesai dalam 3 menit"], "correctIndex": 0, "timeLimitSec": 30, "points": 1000, "explanation": "Radio Cut memastikan alur emosi dan struktur narasi kuat sebelum pemolesan visual."}, {"id": "s3sas_08", "type": "mcq", "prompt": "Fungsi segmen 'Cold Open' (10–15 detik kutipan terkuat sebelum judul muncul) pada Mini Dokumenter adalah...", "options": ["Langsung memancing rasa penasaran penonton sejak detik pertama sebelum masuk ke judul dan perkenalan tokoh", "Menampilkan daftar pustaka riset selama 15 detik", "Menutup film dengan layar hitam kosong", "Menurunkan volume audio hingga bisu", "Menguji kecepatan koneksi internet"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Cold Open memberi pengait emosional instan bagi audiens dokumenter."}, {"id": "s3sas_09", "type": "mcq", "prompt": "Pada mode Multi-Camera Monitor Premiere Pro, cara cepat berpindah antara Cam A (MS) dan Cam B (CU) secara real-time saat video diputar adalah...", "options": ["Menekan tombol angka 1 dan 2 pada keyboard", "Menekan Ctrl + M berulang kali", "Menghapus track V1 secara manual", "Menekan tombol F9 pada audio", "Mengubah font pada Essential Graphics"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Angka 1, 2, 3 pada mode Multicam memotong dan memilih angle kamera secara instan."}, {"id": "s3sas_10", "type": "mcq", "prompt": "Kaidah keterbacaan standar untuk pemasangan Subtitle / Captions pada Mini Dokumenter adalah...", "options": ["Maksimal 1–2 baris per tampilan (≤42 karakter/baris), Sans-Serif kontras tinggi, bebas typo, dan aman di Title Safe", "Satu paragraf 6 baris memenuhi setengah layar", "Menggunakan huruf sambung tipis warna kuning di latar putih", "Tampil hanya 0,3 detik per kalimat panjang", "Ditempatkan menutupi mata narasumber"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Maksimal 2 baris dengan kontras jelas memastikan subtitle nyaman dibaca di layar HP maupun proyektor."}, {"id": "s3sas_11", "type": "mcq", "prompt": "Standar tingkat kekerasan audio rata-rata (Integrated Loudness) yang direkomendasikan untuk penayangan digital seperti YouTube & streaming modern adalah...", "options": ["-14 LUFS dengan True Peak maksimal -1.0 dBTP", "+6 LUFS dengan lampu indikator merah penuh", "-45 LUFS agar nyaris tidak terdengar", "0 LUFS tanpa batas limiter", "-1 LUFS pada semua track"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "-14 LUFS adalah standar loudness platform digital modern agar nyaman dan konsisten."}, {"id": "s3sas_12", "type": "mcq", "prompt": "Perbedaan utama antara 'Burn-in Captions' dengan file subtitle '.SRT' saat ekspor dokumenter adalah...", "options": ["Burn-in Captions tertanam permanen ke dalam gambar video; file .SRT terpisah sehingga bisa dinyalakan/dimatikan penonton (CC)", "Burn-in Captions hanya berupa suara; .SRT berupa gambar JPG", "Burn-in Captions tidak bisa dibaca di HP; .SRT tidak bisa dibaca di YouTube", "Keduanya otomatis menghapus suara narasumber", "File .SRT hanya dapat dibuka di Microsoft Excel"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Burn-in cocok untuk media sosial/screening offline, sedangkan .SRT ideal untuk tombol CC di YouTube."}, {"id": "s3sas_13", "type": "mcq", "prompt": "Karakter Color Grading yang paling tepat untuk Mini Dokumenter profil UMKM atau komunitas sekolah adalah...", "options": ["Natural, bersih, skin tone sehat dan autentik sehingga cerita narasumber terasa jujur dan dekat", "Warna neon ekstrem ungu-hijau pada seluruh wajah", "Efek strobo berkedip cepat sepanjang wawancara", "Over-exposed putih silau hingga detail wajah hilang", "Saturasi dinaikkan ke 200%"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Kejujuran visual dan warna kulit natural memperkuat empati penonton terhadap tokoh dokumenter."}, {"id": "s3sas_14", "type": "mcq", "prompt": "Aturan emas penyusunan Personal Editor Showreel berdurasi 30–45 detik untuk melamar PKL, kerja, atau klien adalah...", "options": ["Buka dengan 3–5 detik cuplikan TERBAIK, cantumkan label peran jujur di tiap cuplikan, dan tutup dengan kartu kontak bersih", "Taruh video terlama dan paling biasa saja di 20 detik pertama", "Masukkan seluruh proyek 4 menit secara utuh hingga Showreel berdurasi 20 menit", "Jangan mencantumkan nama dan kontak agar tampak misterius", "Klaim seluruh pekerjaan tim sebagai karya sendiri tanpa label peran"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Showreel adalah CV visual: kualitas tertinggi di 5 detik pertama + transparansi peran + kontak jelas."}, {"id": "s3sas_15", "type": "mcq", "prompt": "Mengapa mencantumkan label peran (misal 'Editor & Colorist' atau 'DOP') pada cuplikan karya kelompok di Personal Showreel menjadi etika profesional wajib?", "options": ["Agar klien/rekruter mengetahui secara jujur keahlian dan kontribusi spesifik kita di dalam proyek tim tersebut", "Supaya layar tampak penuh tulisan", "Untuk menutupi kesalahan framing di sudut gambar", "Agar durasi video bertambah 2 menit", "Karena diwajibkan menyembunyikan nama sekolah"], "correctIndex": 0, "timeLimitSec": 25, "points": 1000, "explanation": "Kejujuran peran membangun kepercayaan profesional di industri kreatif dan pengujian UKK."}]}
-    /* === SEM2_SEM3_TEMPLATES_END === */
+    }
   ];
 }
 
@@ -616,26 +657,102 @@ function scheduleCloudWrite(context, env, keyId, payloadObj, opts) {
   return p;
 }
 
+// --------------------------------------------------------------------------
+// SAFE MERGE-BY-ID (bank & teacher registry are whole-document cloud keys:
+// merging instead of overwriting means two isolates writing at once never
+// erase each other's new quizzes or newly registered teachers)
+// --------------------------------------------------------------------------
+function mergeRecordsById(localArr, remoteArr, deadIds) {
+  const out = new Map();
+  const dead = deadIds || new Set();
+  const consider = rec => {
+    if (!rec || !rec.id || dead.has(rec.id)) return;
+    const cur = out.get(rec.id);
+    if (!cur || String(rec.updatedAt || "") > String(cur.updatedAt || "")) out.set(rec.id, rec);
+  };
+  (localArr || []).forEach(consider); // local wins ties
+  (remoteArr || []).forEach(consider);
+  return Array.from(out.values());
+}
+
+function sortBankNewestFirst(list) {
+  return list.sort((a, b) => String(b.createdAt || "").localeCompare(String(a.createdAt || "")));
+}
+
+function mergeCloudTeachers(cloudTeachers) {
+  if (!cloudTeachers || !Array.isArray(cloudTeachers.teachers)) return;
+  const merged = mergeRecordsById(MEM.teachers || [], cloudTeachers.teachers, null);
+  // Guard against the same username registered concurrently in 2 isolates: keep the earliest account
+  const byUser = new Map();
+  merged
+    .slice()
+    .sort((a, b) => String(a.createdAt || "").localeCompare(String(b.createdAt || "")))
+    .forEach(t => {
+      const key = normalizeUsername(t.username);
+      if (key && !byUser.has(key)) byUser.set(key, t);
+    });
+  MEM.teachers = Array.from(byUser.values());
+  const incAt = String(cloudTeachers.updatedAt || "");
+  if (incAt > String(MEM.teachersUpdatedAt || "")) MEM.teachersUpdatedAt = incAt;
+}
+
+function mergeCloudBank(cloudBank) {
+  if (!cloudBank || !Array.isArray(cloudBank.quizzes)) return;
+  if (Array.isArray(cloudBank.deletedIds)) {
+    cloudBank.deletedIds.forEach(id => MEM.bankDeletedIds.add(String(id)));
+  }
+  const merged = mergeRecordsById(MEM.bank || [], cloudBank.quizzes, MEM.bankDeletedIds);
+  MEM.bank = sortBankNewestFirst(merged.filter(q => !isLegacySeedQuiz(q)));
+  const incAt = String(cloudBank.updatedAt || "");
+  if (incAt > String(MEM.bankUpdatedAt || "")) MEM.bankUpdatedAt = incAt;
+}
+
+function bankCloudPayload(nowIso) {
+  return {
+    quizzes: MEM.bank,
+    deletedIds: Array.from(MEM.bankDeletedIds).slice(-500),
+    updatedAt: nowIso
+  };
+}
+
+// Fresh read straight from GAS (bypassing the 6s edge snapshot) used right before
+// whole-document writes, so the merge sees what other isolates wrote moments ago.
+async function fetchCloudOverridesFresh(env) {
+  const gasUrl = getGasUrl(env);
+  if (!gasUrl || gasUrl === "OFFLINE") return null;
+  try {
+    const sep = gasUrl.includes("?") ? "&" : "?";
+    const res = await fetchWithTimeout(gasUrl + sep + "t=" + Date.now(), { method: "GET", redirect: "follow" }, 3500);
+    if (!res || !res.ok) return null;
+    const json = await res.json();
+    return (json && json.portalDb && json.portalDb.gradeOverrides) || null;
+  } catch (e) {
+    return null;
+  }
+}
+
+async function persistBankMerged(env) {
+  const fresh = await fetchCloudOverridesFresh(env);
+  if (fresh) mergeCloudBank(fresh["__QUIZ_BANK_V1__"]);
+  const nowIso = new Date().toISOString();
+  MEM.bankUpdatedAt = nowIso;
+  await pushCloudKey(env, "__QUIZ_BANK_V1__", bankCloudPayload(nowIso));
+}
+
+async function persistTeachersMerged(env) {
+  const nowIso = new Date().toISOString();
+  MEM.teachersUpdatedAt = nowIso;
+  await pushCloudKey(env, "__QUIZ_TEACHERS_V1__", { teachers: MEM.teachers, updatedAt: nowIso });
+}
+
 function applyOverridesSnapshot(overrides) {
   if (!overrides || typeof overrides !== "object") return;
 
-  // 0. Teachers registry
-  const cloudTeachers = overrides["__QUIZ_TEACHERS_V1__"];
-  if (cloudTeachers && Array.isArray(cloudTeachers.teachers)) {
-    if (!MEM.teachersUpdatedAt || String(cloudTeachers.updatedAt || "") >= MEM.teachersUpdatedAt) {
-      MEM.teachers = cloudTeachers.teachers;
-      MEM.teachersUpdatedAt = String(cloudTeachers.updatedAt || "");
-    }
-  }
+  // 0. Teachers registry (merge by id)
+  mergeCloudTeachers(overrides["__QUIZ_TEACHERS_V1__"]);
 
-  // 1. Bank
-  const cloudBank = overrides["__QUIZ_BANK_V1__"];
-  if (cloudBank && Array.isArray(cloudBank.quizzes)) {
-    if (!MEM.bankUpdatedAt || String(cloudBank.updatedAt || "") >= MEM.bankUpdatedAt) {
-      MEM.bank = cloudBank.quizzes;
-      MEM.bankUpdatedAt = String(cloudBank.updatedAt || "");
-    }
-  }
+  // 1. Bank (merge by id + tombstones + legacy seed filter)
+  mergeCloudBank(overrides["__QUIZ_BANK_V1__"]);
 
   // 2. Room Index
   const cloudIdx = overrides["__QUIZ_INDEX_V1__"];
@@ -662,10 +779,9 @@ function applyOverridesSnapshot(overrides) {
     } else if (k.startsWith("__QUIZ_P_")) {
       const p = overrides[k];
       if (p && p.pin && p.playerId) {
-        const pk = `${p.pin}__${p.playerId}`;
-        const cur = MEM.players[pk];
+        const cur = MEM.players[`${p.pin}__${p.playerId}`];
         if (!cur || Number(p.revision || 0) > Number(cur.revision || 0)) {
-          MEM.players[pk] = p;
+          putPlayer(p.pin, p);
         }
       }
     }
@@ -742,6 +858,10 @@ async function hydrateFromCloud(env, secret, force = false) {
       MEM.teachersUpdatedAt = new Date().toISOString();
     }
 
+    if (Array.isArray(MEM.bank)) {
+      MEM.bank = MEM.bank.filter(q => !isLegacySeedQuiz(q));
+    }
+
     if (!Array.isArray(MEM.bank) || MEM.bank.length === 0) {
       const seeds = getSeedQuizzesPlain();
       const sealedSeeds = [];
@@ -800,16 +920,23 @@ async function ensureHydratedSWR(context, env, secret, options) {
 // ============================================================================
 // PLAYER & ROOM RECONCILIATION
 // ============================================================================
+// O(1) per-room index: a 40-student class never scans the 1,000+ students of other rooms.
+function putPlayer(pin, player) {
+  if (!player || !player.playerId) return player;
+  const roomPin = String(pin || player.pin || "");
+  MEM.players[`${roomPin}__${player.playerId}`] = player;
+  let idx = MEM.roomPlayers[roomPin];
+  if (!idx) {
+    idx = new Map();
+    MEM.roomPlayers[roomPin] = idx;
+  }
+  idx.set(player.playerId, player);
+  return player;
+}
+
 function getPlayersForRoom(pin) {
-  const prefix = `${pin}__`;
-  const list = [];
-  Object.keys(MEM.players).forEach(k => {
-    if (k.startsWith(prefix)) {
-      const p = MEM.players[k];
-      if (p) list.push(p);
-    }
-  });
-  return list;
+  const idx = MEM.roomPlayers[String(pin || "")];
+  return idx ? Array.from(idx.values()) : [];
 }
 
 function applyRoomCommandToPlayer(room, player) {
@@ -944,14 +1071,16 @@ function sanitizePlayerForStudent(room, player) {
   const maxAllowedWarnings = maxBaseWarnings + Number(player.extraAllowance || 0);
   const totalQ = (room.questionsPublic || []).length;
   const isFinished = player.status === "finished" || room.status === "ended";
-  const strict = !(room.settings && room.settings.strictNoReveal === false);
+  // Closed exam mode only when the teacher explicitly ticks it (default: live Benar/Salah feedback)
+  const strict = isStrictRoom(room);
   const canShowScore = Boolean(
     room.settings &&
-    (room.settings.showFinalScore === true || room.status === "ended") &&
+    (room.settings.showFinalScore !== false || room.status === "ended") &&
     isFinished
   );
 
   const answeredIds = Object.keys(player.answers || {});
+  const correctNow = Number(player.correctCount || 0);
 
   return {
     playerId: player.playerId,
@@ -967,15 +1096,21 @@ function sanitizePlayerForStudent(room, player) {
     maxWarnings: maxAllowedWarnings,
     answeredIds,
     answeredCount: answeredIds.length,
-    correctCount: canShowScore ? Number(player.correctCount || 0) : null,
+    correctCount: canShowScore ? correctNow : null,
+    wrongCount: canShowScore ? Math.max(0, answeredIds.length - correctNow) : null,
+    unansweredCount: canShowScore ? Math.max(0, totalQ - answeredIds.length) : null,
     totalQuestions: totalQ,
     streak: strict ? 0 : Number(player.streak || 0),
     totalPoints: (!strict || canShowScore) ? Number(player.totalPoints || 0) : null,
     academicScore: canShowScore ? Number(player.academicScore || 0) : null,
     durationSec: isFinished ? computeDurationSec(player.startedAt, player.finishedAt) : null,
     finishedAt: player.finishedAt || null,
-    receiptCode: `RK-${room.pin}-${player.playerId.slice(-5).toUpperCase()}`
+    receiptCode: receiptCodeFor(room, player)
   };
+}
+
+function isStrictRoom(room) {
+  return Boolean(room && room.settings && room.settings.strictNoReveal === true);
 }
 
 function projectLobbyPeer(p) {
@@ -991,7 +1126,11 @@ function projectLobbyPeer(p) {
   };
 }
 
-function getPublicLobbySnapshot(room, priorityPlayerId, maxPeers = 36) {
+// Matches QuizCharacters.MAX_STAGE_ACTORS on the client: the lobby stage shows up to 45 actors
+// and a "+N peserta lainnya" badge for the rest, so sending more peers would only waste bandwidth.
+const LOBBY_STAGE_PEERS = 45;
+
+function getPublicLobbySnapshot(room, priorityPlayerId, maxPeers = LOBBY_STAGE_PEERS) {
   const pin = room.pin;
   const now = Date.now();
   const cached = MEM.lobbyTopCache[pin];
@@ -1040,7 +1179,7 @@ function getPublicLobbySnapshot(room, priorityPlayerId, maxPeers = 36) {
 }
 
 function buildPublicLobbyPeers(room, priorityPlayerId) {
-  return getPublicLobbySnapshot(room, priorityPlayerId, 36).peers;
+  return getPublicLobbySnapshot(room, priorityPlayerId, LOBBY_STAGE_PEERS).peers;
 }
 
 // ============================================================================
@@ -1078,25 +1217,26 @@ async function requireTeacher(request, body, env, secret) {
   const tok = headerTok || (body && body.teacherToken) || "";
   if (tok) {
     const verified = await verifyToken(tok, secret);
-    if (verified && verified.role === "teacher") {
+    const isLegacyAdminToken = verified && (verified.isAdmin || verified.teacherId === "admin_school");
+    if (verified && verified.role === "teacher" && (!isLegacyAdminToken || isAdminPinEnabled(env))) {
       return {
         role: "teacher",
         teacherId: verified.teacherId || "admin_school",
         username: verified.username || "admin",
         name: verified.name || "Guru SMK Bina Bangsa",
-        subject: verified.subject || "Semua Mata Pelajaran",
+        subject: verified.subject || "Lintas Kompetensi",
         isAdmin: Boolean(verified.isAdmin)
       };
     }
   }
   const pin = body && body.teacherPin ? String(body.teacherPin).trim() : "";
-  if (pin && pin === getTeacherPin(env)) {
+  if (pin && isAdminPinEnabled(env) && pin === getTeacherPin(env)) {
     return {
       role: "teacher",
       teacherId: "admin_school",
       username: "admin",
       name: "Admin Sekolah",
-      subject: "Semua Mata Pelajaran",
+      subject: "Lintas Kompetensi",
       isAdmin: true
     };
   }
@@ -1120,7 +1260,7 @@ export async function onRequestGet(context) {
     return jsonResp({
       status: "ok",
       service: "RuangKuis SMK Bina Bangsa (Multi-Teacher Live Engine)",
-      version: "2.1.0",
+      version: "2.2.0",
       serverTime: new Date().toISOString()
     });
   }
@@ -1283,14 +1423,14 @@ export async function onRequestPost(context) {
         revision: 1,
         updatedAt: nowIso
       };
-      MEM.players[pk] = player;
+      putPlayer(pin, player);
       if (MEM.lobbyTopCache[pin]) MEM.lobbyTopCache[pin].total += 1;
     }
 
     scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player, { immediate: true });
     const receiptToken = await signToken({ pin, player }, secret);
     const canSendQuestions = room.status === "live" && player.status === "playing";
-    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, 36);
+    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, LOBBY_STAGE_PEERS);
 
     return jsonResp({
       status: "ok",
@@ -1436,14 +1576,14 @@ export async function onRequestPost(context) {
         revision: 1,
         updatedAt: nowIso
       };
-      MEM.players[pk] = player;
+      putPlayer(pin, player);
       if (MEM.lobbyTopCache[pin]) MEM.lobbyTopCache[pin].total += 1;
     }
 
     scheduleCloudWrite(context, env, `__QUIZ_P_${pin}_${player.playerId}__`, player, { immediate: true });
     const receiptToken = await signToken({ pin, player }, secret);
     const canSendQuestions = room.status === "live" && player.status === "playing";
-    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, 36);
+    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, LOBBY_STAGE_PEERS);
 
     return jsonResp({
       status: "ok",
@@ -1501,7 +1641,7 @@ export async function onRequestPost(context) {
       player.updatedAt = new Date().toISOString();
     }
 
-    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, 36);
+    const lobbySnap = getPublicLobbySnapshot(room, player.playerId, LOBBY_STAGE_PEERS);
     return jsonResp({
       status: "ok",
       peerCount: lobbySnap.peerCount,
@@ -1531,7 +1671,7 @@ export async function onRequestPost(context) {
       if (rec && rec.pin === pin && rec.player && rec.player.playerId === sess.playerId) {
         if (!player || Number(rec.player.revision || 0) > Number(player.revision || 0)) {
           player = rec.player;
-          MEM.players[pk] = player;
+          putPlayer(pin, player);
         }
       }
     }
@@ -1562,7 +1702,7 @@ export async function onRequestPost(context) {
 
     const canSendQuestions = room.status === "live" && player.status === "playing" && !body.hasQuestions;
     const receiptToken = dirty ? await signToken({ pin, player }, secret) : (body.receiptToken || await signToken({ pin, player }, secret));
-    const lobbySnap = room.status === "lobby" ? getPublicLobbySnapshot(room, player.playerId, 36) : { peerCount: 0, peers: [] };
+    const lobbySnap = room.status === "lobby" ? getPublicLobbySnapshot(room, player.playerId, LOBBY_STAGE_PEERS) : { peerCount: 0, peers: [] };
 
     return jsonResp({
       status: "ok",
@@ -1608,7 +1748,7 @@ export async function onRequestPost(context) {
       if (rec && rec.pin === pin && rec.player && rec.player.playerId === sess.playerId) {
         if (!player || Number(rec.player.revision || 0) > Number(player.revision || 0)) {
           player = rec.player;
-          MEM.players[pk] = player;
+          putPlayer(pin, player);
         }
       }
     }
@@ -1709,14 +1849,23 @@ export async function onRequestPost(context) {
     });
     const receiptToken = await signToken({ pin, player }, secret);
 
-    const strict = !(room.settings && room.settings.strictNoReveal === false);
+    const strict = isStrictRoom(room);
 
+    // Feedback carries ONLY correctness + points earned. The correct option is never sent while the
+    // session is active, so a wrong answer cannot be used to deduce the key for classmates.
     return jsonResp({
       status: "ok",
       lockedQuestionId: questionId,
       feedback: strict
         ? { mode: "strict_sealed" }
-        : { mode: "arena_points", isCorrect, pointsEarned, streak: player.streak },
+        : {
+            mode: "arena_points",
+            isCorrect,
+            timedOut,
+            pointsEarned,
+            streak: Number(player.streak || 0),
+            totalPoints: Number(player.totalPoints || 0)
+          },
       player: sanitizePlayerForStudent(room, player),
       receiptToken
     });
@@ -1741,7 +1890,7 @@ export async function onRequestPost(context) {
       if (rec && rec.pin === pin && rec.player && rec.player.playerId === sess.playerId) {
         if (!player || Number(rec.player.revision || 0) > Number(player.revision || 0)) {
           player = rec.player;
-          MEM.players[pk] = player;
+          putPlayer(pin, player);
         }
       }
     }
@@ -1814,7 +1963,7 @@ export async function onRequestPost(context) {
       if (rec && rec.pin === pin && rec.player && rec.player.playerId === sess.playerId) {
         if (!player || Number(rec.player.revision || 0) > Number(player.revision || 0)) {
           player = rec.player;
-          MEM.players[pk] = player;
+          putPlayer(pin, player);
         }
       }
     }
@@ -1862,6 +2011,9 @@ export async function onRequestPost(context) {
     }
 
     if (!Array.isArray(MEM.teachers)) MEM.teachers = [];
+    // Merge the freshest registry first so a username taken seconds ago in another isolate is seen
+    const freshForRegister = await fetchCloudOverridesFresh(env);
+    if (freshForRegister) mergeCloudTeachers(freshForRegister["__QUIZ_TEACHERS_V1__"]);
     if (MEM.teachers.some(t => normalizeUsername(t.username) === username)) {
       return jsonResp({ status: "error", message: "Username sudah terdaftar. Silakan masuk di tab Login Guru atau pilih username lain." }, 409);
     }
@@ -1882,12 +2034,7 @@ export async function onRequestPost(context) {
       updatedAt: nowIso
     };
     MEM.teachers.push(newTeacher);
-    MEM.teachersUpdatedAt = nowIso;
-
-    await pushCloudKey(env, "__QUIZ_TEACHERS_V1__", {
-      teachers: MEM.teachers,
-      updatedAt: nowIso
-    });
+    await persistTeachersMerged(env);
 
     const teacherToken = await signToken(
       {
@@ -1919,7 +2066,13 @@ export async function onRequestPost(context) {
 
     // Path 1: Account login by username + password
     if (username) {
-      const found = (MEM.teachers || []).find(t => normalizeUsername(t.username) === username);
+      let found = (MEM.teachers || []).find(t => normalizeUsername(t.username) === username);
+      if (!found) {
+        // Account may have been registered moments ago in another edge isolate
+        const freshForLogin = await fetchCloudOverridesFresh(env);
+        if (freshForLogin) mergeCloudTeachers(freshForLogin["__QUIZ_TEACHERS_V1__"]);
+        found = (MEM.teachers || []).find(t => normalizeUsername(t.username) === username);
+      }
       if (!found) {
         return jsonResp({ status: "error", message: "Akun guru tidak ditemukan. Periksa username atau daftar akun baru." }, 401);
       }
@@ -1950,12 +2103,15 @@ export async function onRequestPost(context) {
       });
     }
 
-    // Path 2: School Admin PIN login (backward compatible)
+    // Path 2: School Admin PIN login (disabled unless QUIZ_ALLOW_ADMIN_PIN=1)
+    if (!isAdminPinEnabled(env)) {
+      return jsonResp({ status: "error", message: "Masuk dengan username & password guru Anda, atau daftar akun guru baru." }, 400);
+    }
     if (password !== getTeacherPin(env)) {
       return jsonResp({ status: "error", message: "PIN Admin Sekolah tidak sesuai." }, 401);
     }
     const teacherName = String(body.teacherName || "Admin Sekolah SMK Bina Bangsa").trim().slice(0, 64);
-    const subject = String(body.subject || "Semua Mata Pelajaran").trim().slice(0, 64);
+    const subject = String(body.subject || "Lintas Kompetensi").trim().slice(0, 64);
     const teacherToken = await signToken(
       {
         role: "teacher",
@@ -2091,12 +2247,7 @@ export async function onRequestPost(context) {
     } else {
       MEM.bank.unshift(sealed);
     }
-    MEM.bankUpdatedAt = nowIso;
-
-    await pushCloudKey(env, "__QUIZ_BANK_V1__", {
-      quizzes: MEM.bank,
-      updatedAt: nowIso
-    });
+    await persistBankMerged(env);
 
     return jsonResp({
       status: "ok",
@@ -2113,13 +2264,12 @@ export async function onRequestPost(context) {
     if (target && !teacher.isAdmin && target.ownerId !== teacher.teacherId) {
       return jsonResp({ status: "error", message: "Anda tidak memiliki izin menghapus kuis milik guru lain." }, 403);
     }
+    if (target && target.id === STARTER_TEMPLATE_ID && !teacher.isAdmin) {
+      return jsonResp({ status: "error", message: "Contoh kuis bawaan tidak dapat dihapus. Gunakan tombol Salin untuk membuat versi Anda." }, 403);
+    }
     MEM.bank = (MEM.bank || []).filter(x => x.id !== qid);
-    const nowIso = new Date().toISOString();
-    MEM.bankUpdatedAt = nowIso;
-    await pushCloudKey(env, "__QUIZ_BANK_V1__", {
-      quizzes: MEM.bank,
-      updatedAt: nowIso
-    });
+    if (qid) MEM.bankDeletedIds.add(qid);
+    await persistBankMerged(env);
     return jsonResp({ status: "ok", deletedId: qid });
   }
 
@@ -2148,8 +2298,9 @@ export async function onRequestPost(context) {
 
     const rawSet = body.settings || {};
     const settings = {
-      strictNoReveal: rawSet.strictNoReveal !== false,
-      showFinalScore: Boolean(rawSet.showFinalScore),
+      // Default: live Benar/Salah feedback + final score shown. Closed exam mode is opt-in.
+      strictNoReveal: rawSet.strictNoReveal === true,
+      showFinalScore: rawSet.showFinalScore !== false,
       shuffleQuestions: rawSet.shuffleQuestions !== false,
       shuffleOptions: rawSet.shuffleOptions !== false,
       requireFullscreen: rawSet.requireFullscreen !== false,
@@ -2231,6 +2382,10 @@ export async function onRequestPost(context) {
       return jsonResp({ status: "error", message: "Sesi ruang ini milik guru lain." }, 403);
     }
 
+    // Lean live payload: while a session is running the teacher dashboard polls every ~3s, so per-answer
+    // maps & full question keys are only sent when the session ended, for exports, or a student detail view.
+    const includeAnswers = body.includeAnswers === true || (body.includeAnswers !== false && room.status === "ended");
+
     const vault = (await decryptVault(room.answerVaultCipher, secret)) || {};
     const questionsFull = (room.questionsPublic || []).map(q => ({
       ...q,
@@ -2298,7 +2453,8 @@ export async function onRequestPost(context) {
         endedAt: room.endedAt,
         questionCount: questionsFull.length
       },
-      questions: questionsFull,
+      includesAnswers: includeAnswers,
+      questions: includeAnswers ? questionsFull : [],
       itemAnalysis,
       players: activePlayers.map((p, idx) => {
         const answered = Number(p.answeredCount || 0);
@@ -2329,11 +2485,15 @@ export async function onRequestPost(context) {
           streak: Number(p.streak || 0),
           maxStreak: Number(p.maxStreak || 0),
           durationSec: computeDurationSec(p.startedAt, p.finishedAt),
+          receiptCode: receiptCodeFor(room, p),
           joinedAt: p.joinedAt,
           startedAt: p.startedAt,
           finishedAt: p.finishedAt,
-          violations: Array.isArray(p.violations) ? p.violations : [],
-          answers: p.answers || {}
+          violations: Array.isArray(p.violations)
+            ? (includeAnswers ? p.violations : p.violations.slice(-12))
+            : [],
+          violationCount: Array.isArray(p.violations) ? p.violations.length : 0,
+          answers: includeAnswers ? (p.answers || {}) : undefined
         };
       })
     });

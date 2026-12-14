@@ -1,12 +1,13 @@
 /**
  * RuangKuis SMK Bina Bangsa (quiz.smkbinabangsa.biz.id)
  * Main Frontend Controller:
- * - Instant Student Join (Code + Nama + Kelas + No. Absen, no Gmail required)
- * - SMA/SMK Uniform Character Customizer & Animated Interactive Waiting Room
- * - Wayground-style Focused Arena (Question & Options Only + Inter-Question Pause)
+ * - Instant Student Join (Kode Ruang + Nama + Kelas + No. Absen)
+ * - "Lemari Dandan" 6-tab Avatar Wardrobe & GPU-animated Interactive Waiting Room
+ * - Focused Arena with instant Benar/Salah feedback (answer key never sent to the client)
+ * - Official "Bukti Nilai" code [TINGKAT]-[JURUSAN]-[INISIAL]-[MAPEL]-[ABSEN] + PNG card download
  * - ProctorGuard Anti-Cheat Monitor & Lock/Unlock Flow
- * - Multi-Teacher Auth (Register / Login / Admin PIN), Manual 1-by-1 Builder,
- *   Word (.docx) Importer & Exporter, and Complete Filterable Results Table.
+ * - Multi-Teacher Auth (personal Login / Register), Manual 1-by-1 Builder,
+ *   Word (.docx) Importer & Exporter, and a paginated, filterable Results Table.
  */
 (function () {
   "use strict";
@@ -25,6 +26,109 @@
     perangkat_lunak: { code: "PL", label: "Perangkat Lunak Desain (XI DKV)" },
     dkv_x: { code: "DKVX", label: "Dasar-Dasar DKV (X DKV)" }
   };
+
+  // ==========================================================================
+  // OFFICIAL SMK BINA BANGSA "BUKTI NILAI" CODE (mirrors functions/api/quiz.js)
+  // [TINGKAT]-[JURUSAN]-[INISIAL_NAMA]-[SINGKATAN_MAPEL]-[NO_ABSEN]  e.g. XI-DKV-AAM-EAV-14
+  // ==========================================================================
+  const RuangKuisReceipt = (function () {
+    const LEVEL_MAP = { X: "X", XI: "XI", XII: "XII", "10": "X", "11": "XI", "12": "XII" };
+    const MAJOR_ALIASES = { DKV: "DKV", MPLB: "MPLB", OTKP: "MPLB", PM: "PM", BDP: "PM", AKL: "AKL" };
+    const CLASS_MARKER_TOKENS = new Set(["DKV", "MPLB", "OTKP", "PM", "BDP", "AKL", "TKJ", "RPL", "IPA", "IPS", "X", "XI", "XII"]);
+    const SUBJECT_STOPWORDS = new Set(["DAN", "AND", "DI", "KE", "DARI", "UNTUK", "YANG", "ATAU", "THE", "OF", "PADA", "DENGAN"]);
+    const SUBJECT_EXACT = { "BAHASA INDONESIA": "BIND", "BAHASA INGGRIS": "BING" };
+    const SUBJECT_SINGLE_WORD = {
+      MATEMATIKA: "MTK", INFORMATIKA: "INF", SEJARAH: "SEJ", FISIKA: "FIS", KIMIA: "KIM",
+      BIOLOGI: "BIO", EKONOMI: "EKO", SOSIOLOGI: "SOS", GEOGRAFI: "GEO", AKUNTANSI: "AKT",
+      KEWIRAUSAHAAN: "KWU", PERPAJAKAN: "PJK", PEMASARAN: "PMS", ANIMASI: "ANM", FOTOGRAFI: "FTG"
+    };
+    const stripDiacritics = v => String(v || "").normalize("NFD").replace(/[\u0300-\u036f]/g, "");
+
+    function parseClassLabel(raw) {
+      let str = stripDiacritics(raw).toUpperCase().replace(/[^A-Z0-9]+/g, " ").trim();
+      str = str.replace(/\b(XII|XI|X)(DKV|MPLB|OTKP|PM|BDP|AKL)/g, "$1 $2");
+      str = str.replace(/([A-Z])(\d)/g, "$1 $2").replace(/(\d)([A-Z])/g, "$1 $2");
+      let level = "";
+      let major = "";
+      let rombel = "";
+      let otherMajor = "";
+      str.split(/\s+/).filter(Boolean).forEach(tk => {
+        if (!level && LEVEL_MAP[tk]) { level = LEVEL_MAP[tk]; return; }
+        if (!major && MAJOR_ALIASES[tk]) { major = MAJOR_ALIASES[tk]; return; }
+        if (!rombel && (level || major) && /^\d{1,2}$/.test(tk)) { rombel = String(parseInt(tk, 10)); return; }
+        if (!otherMajor && /^[A-Z]{2,6}$/.test(tk)) otherMajor = tk;
+      });
+      return { level, major, rombel, otherMajor };
+    }
+
+    function normalizeClassLabel(raw) {
+      const clean = String(raw || "").trim().replace(/\s+/g, " ").toUpperCase().slice(0, 32);
+      if (!clean) return "";
+      const p = parseClassLabel(clean);
+      if (p.level && p.major) return `${p.level} ${p.major}${p.rombel ? " " + p.rombel : ""}`;
+      return clean.replace(/^(10|11|12)\b/, m => LEVEL_MAP[m]);
+    }
+
+    function nameInitials(name) {
+      const words = stripDiacritics(name).split(/[\s\-.]+/).map(w => w.replace(/[^A-Za-z]/g, "")).filter(Boolean);
+      return words.map(w => w[0].toUpperCase()).join("").slice(0, 6) || "NN";
+    }
+
+    function subjectAbbrev(label) {
+      const raw = stripDiacritics(label);
+      const parenTokens = [];
+      const base = raw.replace(/\(([^)]*)\)/g, (_, inner) => {
+        parenTokens.push(String(inner || "").trim());
+        return " ";
+      });
+      const upBase = base.toUpperCase().replace(/[^A-Z0-9& ]+/g, " ").replace(/\s+/g, " ").trim();
+      if (SUBJECT_EXACT[upBase]) return SUBJECT_EXACT[upBase];
+      const parenAcr = parenTokens.find(t =>
+        /^[A-Za-z]{2,6}$/.test(t) && (t.match(/[A-Z]/g) || []).length >= 2 && !CLASS_MARKER_TOKENS.has(t.toUpperCase())
+      );
+      if (parenAcr) return parenAcr.toUpperCase();
+      const words = [];
+      base.split(/\s+/).forEach(w => {
+        const cleanW = w.replace(/[^A-Za-z0-9-]/g, "");
+        if (!cleanW) return;
+        const parts = cleanW.split("-").filter(Boolean);
+        if (parts.length === 2 && parts[0].toLowerCase() === parts[1].toLowerCase()) words.push(parts[0]);
+        else parts.forEach(pt => words.push(pt));
+      });
+      const meaningful = words.filter(w => /^[A-Za-z]/.test(w) && !SUBJECT_STOPWORDS.has(w.toUpperCase()));
+      if (meaningful.length === 0) return "UMUM";
+      const isAcronym = w => /^[A-Z]{2,6}$/.test(w);
+      if (meaningful.length === 1) {
+        const w = meaningful[0];
+        const up = w.toUpperCase();
+        if (SUBJECT_SINGLE_WORD[up]) return SUBJECT_SINGLE_WORD[up];
+        if (isAcronym(w)) return w;
+        return up.replace(/[^A-Z]/g, "").slice(0, 3) || "UMUM";
+      }
+      return meaningful.map(w => (isAcronym(w) ? w : w[0].toUpperCase())).join("").slice(0, 8);
+    }
+
+    function receiptAbsent(raw) {
+      const v = String(raw ?? "").trim();
+      if (/^\d+$/.test(v) && parseInt(v, 10) > 0) return String(parseInt(v, 10)).padStart(2, "0");
+      return v.toUpperCase().replace(/[^A-Z0-9]/g, "") || "00";
+    }
+
+    function buildReceiptCode(info) {
+      const d = info || {};
+      const p = parseClassLabel(d.classCode);
+      return [
+        p.level || "UMUM",
+        p.major || p.otherMajor || "UMUM",
+        nameInitials(d.name),
+        subjectAbbrev(d.subjectLabel),
+        receiptAbsent(d.absentNumber)
+      ].join("-");
+    }
+
+    return { parseClassLabel, normalizeClassLabel, nameInitials, subjectAbbrev, receiptAbsent, buildReceiptCode };
+  })();
+  window.RuangKuisReceipt = RuangKuisReceipt;
 
   function getOrCreateClientKey() {
     try {
@@ -74,6 +178,8 @@
     finishedFanfareForPin: "",
     inCountdown: false,
     studentLobbyStage: null,
+    wardrobeTab: "body",
+    resultsPage: 1,
 
     // QR scanner state
     qrStream: null,
@@ -156,6 +262,10 @@
   function buildJoinLink(pin) {
     const base = getShareBaseOrigin().replace(/\/+$/, "");
     return `${base}/?pin=${encodeURIComponent(pin)}`;
+  }
+
+  function formatPoints(n) {
+    return Math.max(0, Math.round(Number(n) || 0)).toLocaleString("id-ID");
   }
 
   function formatDurationSec(sec) {
@@ -903,7 +1013,7 @@
     state.pendingPin = pin;
     $("profileRoomBadge").textContent = "RUANG " + formatPinDisplay(pin);
     if (state.room) {
-      $("profileSubjectTag").textContent = state.room.subjectLabel || "Semua Mapel";
+      $("profileSubjectTag").textContent = state.room.subjectLabel || "Lintas Kompetensi";
       $("profileRoomSub").textContent = `${state.room.quizTitle || "Kuis Live"} · Guru: ${state.room.hostName || "Guru Pengampu"}`;
     }
 
@@ -922,82 +1032,149 @@
     $("inputStudentName").focus();
   }
 
+  // --------------------------------------------------------------------------
+  // "LEMARI DANDAN" 6-TAB DRESS-UP WARDROBE (visual SVG swatch cards)
+  // --------------------------------------------------------------------------
+  const WARDROBE_TABS = [
+    { id: "body", label: "Tubuh & Wajah", groups: ["gender", "skin", "expr", "cheek"] },
+    { id: "hair", label: "Rambut / Hijab", groups: ["hair", "hairColor"] },
+    { id: "outfit", label: "Outfit", groups: ["outfit", "bottom"] },
+    { id: "head", label: "Topi & Kacamata", groups: ["headwear", "glasses"] },
+    { id: "gear", label: "Prop & Sepatu", groups: ["prop", "shoes"] },
+    { id: "aura", label: "Aura Panggung", groups: ["aura"] }
+  ];
+
+  function wardrobeGroupMeta(field, cfg) {
+    const QC = window.QuizCharacters;
+    const isHijab = QC.isHijabStyle(cfg.hair);
+    switch (field) {
+      case "gender": return { title: "Jenis Kelamin", options: QC.GENDERS, kind: "card" };
+      case "skin": return { title: "Warna Kulit", options: QC.SKIN_TONES, kind: "color" };
+      case "expr": return { title: "Ekspresi Wajah", options: QC.EXPRESSIONS, kind: "card" };
+      case "cheek": return { title: "Detail Pipi", options: QC.CHEEKS, kind: "card" };
+      case "hair": return { title: cfg.gender === "female" ? "Gaya Rambut / Hijab" : "Gaya Rambut", options: QC.HAIR_STYLES[cfg.gender], kind: "card" };
+      case "hairColor":
+        if (!QC.usesHairColorSlot(cfg.hair)) {
+          return { title: "Warna Hijab", options: [], kind: "note", note: "Warna hijab putih / abu-abu sudah tetap. Pilih Hijab Pashmina atau Hijab Sport untuk 8 warna hijab." };
+        }
+        return { title: isHijab ? "Warna Hijab" : "Warna Rambut", options: isHijab ? QC.HIJAB_COLORS : QC.HAIR_COLORS, kind: "color" };
+      case "outfit": return { title: "Outfit / Outerwear SMK", options: QC.OUTFITS, kind: "card" };
+      case "bottom":
+        if (cfg.gender !== "female") {
+          return { title: "Bawahan", options: [], kind: "note", note: "Celana otomatis menyesuaikan warna outfit (abu-abu, atau cokelat untuk Pramuka)." };
+        }
+        return { title: "Bawahan Selaras", options: QC.BOTTOMS, kind: "card" };
+      case "headwear": return { title: "Topi & Headwear", options: QC.HEADWEAR, kind: "card" };
+      case "glasses": return { title: "Kacamata", options: QC.GLASSES_STYLES, kind: "card" };
+      case "prop": return { title: "Prop Tangan", options: QC.PROPS, kind: "card" };
+      case "shoes": return { title: "Sepatu", options: QC.SHOES, kind: "card" };
+      case "aura": return { title: "Aura Panggung", options: QC.AURAS, kind: "card" };
+      default: return { title: field, options: [], kind: "note", note: "" };
+    }
+  }
+
   function renderAvatarCustomizerControls() {
     if (!window.QuizCharacters) return;
     const QC = window.QuizCharacters;
     const cfg = QC.normalizeConfig(state.student.avatar);
     state.student.avatar = cfg;
+    if (!WARDROBE_TABS.some(t => t.id === state.wardrobeTab)) state.wardrobeTab = "body";
 
-    // 1. Gender
-    $("avatarGenderRow").innerHTML = QC.GENDERS.map(g =>
-      `<button type="button" class="chip" data-av-field="gender" data-av-val="${g.id}" aria-pressed="${cfg.gender === g.id ? "true" : "false"}">${escapeHtml(g.label)}</button>`
-    ).join("");
-
-    // Bottom uniform (Celana Abu-Abu / Rok Abu-Abu when female)
-    const bottomGrp = $("avatarBottomGroup");
-    if (cfg.gender === "female") {
-      bottomGrp.hidden = false;
-      $("avatarBottomRow").innerHTML = QC.BOTTOMS.map(b =>
-        `<button type="button" class="chip" data-av-field="bottom" data-av-val="${b.id}" aria-pressed="${cfg.bottom === b.id ? "true" : "false"}">${escapeHtml(b.label)}</button>`
-      ).join("");
-    } else {
-      bottomGrp.hidden = true;
-    }
-
-    // 2. Hairstyles for active gender
-    const hairList = QC.HAIR_STYLES[cfg.gender] || QC.HAIR_STYLES.male;
-    $("avatarHairRow").innerHTML = hairList.map(h =>
-      `<button type="button" class="chip" data-av-field="hair" data-av-val="${h.id}" aria-pressed="${cfg.hair === h.id ? "true" : "false"}">${escapeHtml(h.label)}</button>`
-    ).join("");
-
-    // Skin tones
-    $("avatarSkinRow").innerHTML = QC.SKIN_TONES.map(s =>
-      `<button type="button" class="swatch-btn" data-av-field="skin" data-av-val="${s.id}" aria-pressed="${cfg.skin === s.id ? "true" : "false"}" aria-label="Warna kulit ${escapeHtml(s.label)}" title="${escapeHtml(s.label)}" style="background:${s.fill};"></button>`
-    ).join("");
-
-    // Hair color (hidden if hijab)
-    const isHijab = cfg.hair === "hijab_white" || cfg.hair === "hijab_grey";
-    $("avatarHairColorGroup").hidden = isHijab;
-    if (!isHijab) {
-      $("avatarHairColorRow").innerHTML = QC.HAIR_COLORS.map(h =>
-        `<button type="button" class="swatch-btn" data-av-field="hairColor" data-av-val="${h.id}" aria-pressed="${cfg.hairColor === h.id ? "true" : "false"}" aria-label="Warna rambut ${escapeHtml(h.label)}" title="${escapeHtml(h.label)}" style="background:${h.fill};"></button>`
+    const presetRow = $("avatarPresetRow");
+    if (presetRow) {
+      presetRow.innerHTML = QC.PRESETS.map(pr =>
+        `<button type="button" class="ward-preset" data-av-preset="${escapeHtml(pr.id)}" title="Preset ${escapeHtml(pr.label)}">` +
+        `<span class="ward-preset-thumb">${QC.renderAvatarSVG(pr.config, { mode: "portrait", size: 40, decorative: true })}</span>` +
+        `<span>${escapeHtml(pr.label)}</span></button>`
       ).join("");
     }
 
-    // 3. Glasses
-    $("avatarGlassesRow").innerHTML = QC.GLASSES_STYLES.map(g =>
-      `<button type="button" class="chip" data-av-field="glasses" data-av-val="${g.id}" aria-pressed="${cfg.glasses === g.id ? "true" : "false"}">${escapeHtml(g.label)}</button>`
-    ).join("");
+    const tabsEl = $("avatarWardrobeTabs");
+    if (tabsEl) {
+      tabsEl.innerHTML = WARDROBE_TABS.map(t =>
+        `<button type="button" class="ward-tab" role="tab" id="wardTab_${t.id}" data-ward-tab="${t.id}" aria-selected="${t.id === state.wardrobeTab ? "true" : "false"}" aria-controls="avatarWardrobePanel">${escapeHtml(t.label)}</button>`
+      ).join("");
+    }
 
-    // 4. Expressions
-    $("avatarExprRow").innerHTML = QC.EXPRESSIONS.map(ex =>
-      `<button type="button" class="chip" data-av-field="expr" data-av-val="${ex.id}" aria-pressed="${cfg.expr === ex.id ? "true" : "false"}">${escapeHtml(ex.label)}</button>`
-    ).join("");
+    const panel = $("avatarWardrobePanel");
+    if (!panel) return;
+    const tab = WARDROBE_TABS.find(t => t.id === state.wardrobeTab);
+    panel.setAttribute("aria-labelledby", "wardTab_" + tab.id);
+    panel.innerHTML = tab.groups.map(field => {
+      const meta = wardrobeGroupMeta(field, cfg);
+      let body = "";
+      if (meta.kind === "note") {
+        body = `<p class="ward-note">${escapeHtml(meta.note)}</p>`;
+      } else if (meta.kind === "color") {
+        body = `<div class="ward-swatch-row" role="group" aria-label="${escapeHtml(meta.title)}">` +
+          meta.options.map(o =>
+            `<button type="button" class="ward-swatch" data-av-field="${field}" data-av-val="${escapeHtml(o.id)}" aria-pressed="${cfg[field] === o.id ? "true" : "false"}" title="${escapeHtml(o.label)}" aria-label="${escapeHtml(meta.title)} ${escapeHtml(o.label)}">` +
+            `<span class="ward-swatch-dot" style="background:${o.fill};"></span><span class="ward-swatch-label">${escapeHtml(o.label)}</span></button>`
+          ).join("") + `</div>`;
+      } else {
+        body = `<div class="ward-card-grid" role="group" aria-label="${escapeHtml(meta.title)}">` +
+          meta.options.map(o =>
+            `<button type="button" class="ward-card" data-av-field="${field}" data-av-val="${escapeHtml(o.id)}" aria-pressed="${cfg[field] === o.id ? "true" : "false"}">` +
+            `<span class="ward-thumb">${QC.renderOptionPreview(cfg, field, o.id)}</span>` +
+            `<span class="ward-label">${escapeHtml(o.label)}</span></button>`
+          ).join("") + `</div>`;
+      }
+      return `<section class="ward-group"><div class="customizer-title"><span>${escapeHtml(meta.title)}</span>${meta.options.length ? `<span class="ward-count mono">${meta.options.length}</span>` : ""}</div>${body}</section>`;
+    }).join("");
+  }
 
-    // Wire click handlers
-    document.querySelectorAll("[data-av-field]").forEach(btn => {
-      btn.addEventListener("click", () => {
-        const field = btn.getAttribute("data-av-field");
-        const val = btn.getAttribute("data-av-val");
-        const next = { ...state.student.avatar, [field]: val };
-        if (field === "gender") {
-          const validH = QC.HAIR_STYLES[val] || QC.HAIR_STYLES.male;
-          next.hair = validH[0].id;
-          if (val === "male") next.bottom = "pants";
-        }
-        state.student.avatar = QC.normalizeConfig(next);
-        saveStudentLocal();
-        renderAvatarCustomizerControls();
-        updateProfileLivePreview();
-      });
-    });
+  function applyAvatarChange(next, rerenderControls) {
+    const QC = window.QuizCharacters;
+    state.student.avatar = QC.normalizeConfig(next);
+    saveStudentLocal();
+    if (rerenderControls !== false) renderAvatarCustomizerControls();
+    updateProfileLivePreview();
+  }
+
+  function handleWardrobeClick(e) {
+    const QC = window.QuizCharacters;
+    if (!QC) return;
+    const tabBtn = e.target.closest("[data-ward-tab]");
+    if (tabBtn) {
+      state.wardrobeTab = tabBtn.getAttribute("data-ward-tab");
+      renderAvatarCustomizerControls();
+      const focusTab = $("wardTab_" + state.wardrobeTab);
+      if (focusTab) focusTab.focus();
+      return;
+    }
+    const presetBtn = e.target.closest("[data-av-preset]");
+    if (presetBtn) {
+      const pr = QC.PRESETS.find(x => x.id === presetBtn.getAttribute("data-av-preset"));
+      if (pr) {
+        applyAvatarChange(pr.config);
+        showToast("Preset " + pr.label + " dipakai!");
+      }
+      return;
+    }
+    const optBtn = e.target.closest("[data-av-field]");
+    if (!optBtn) return;
+    const field = optBtn.getAttribute("data-av-field");
+    const val = optBtn.getAttribute("data-av-val");
+    const next = { ...state.student.avatar, [field]: val };
+    if (field === "gender" && val !== state.student.avatar.gender) {
+      next.hair = (QC.HAIR_STYLES[val] || QC.HAIR_STYLES.male)[0].id;
+      if (val === "male") next.bottom = "pants";
+    }
+    applyAvatarChange(next);
+  }
+
+  function resetAvatarToDefault() {
+    const QC = window.QuizCharacters;
+    const gender = (state.student.avatar && state.student.avatar.gender) || "male";
+    applyAvatarChange({ ...QC.DEFAULT_CONFIG, gender, hair: QC.HAIR_STYLES[gender][0].id });
+    showToast("Gaya karakter dikembalikan ke seragam standar.");
   }
 
   function updateProfileLivePreview() {
     if (!window.QuizCharacters) return;
     const QC = window.QuizCharacters;
     const cfg = QC.normalizeConfig(state.student.avatar);
-    $("profileBigAvatarBox").innerHTML = QC.renderAvatarSVG(cfg, { mode: "full", size: 152, decorative: false });
+    $("profileBigAvatarBox").innerHTML = QC.renderAvatarSVG(cfg, { mode: "full", size: 156, decorative: false });
     const nm = $("inputStudentName").value.trim() || "Nama Siswa";
     const cl = $("inputStudentClass").value.trim().toUpperCase() || "Kelas";
     const ab = $("inputStudentAbsent").value.trim() || "-";
@@ -1012,7 +1189,7 @@
     errEl.hidden = true;
 
     const cleanName = $("inputStudentName").value.trim().replace(/\s+/g, " ");
-    const cleanClass = $("inputStudentClass").value.trim().replace(/\s+/g, " ").toUpperCase();
+    const cleanClass = RuangKuisReceipt.normalizeClassLabel($("inputStudentClass").value);
     const cleanAbsent = $("inputStudentAbsent").value.trim();
 
     if (cleanName.length < 2) {
@@ -1022,7 +1199,7 @@
       return;
     }
     if (!cleanClass) {
-      errEl.textContent = "Isi kelas Anda (contoh: XI TKJ 1, X DKV 2, XII IPA 1).";
+      errEl.textContent = "Isi kelas Anda (contoh: XI DKV 1, X MPLB 2, XII AKL 1, XI PM 2).";
       errEl.hidden = false;
       $("inputStudentClass").focus();
       return;
@@ -1036,6 +1213,7 @@
 
     state.student.name = cleanName;
     state.student.classCode = cleanClass;
+    $("inputStudentClass").value = cleanClass;
     state.student.absentNumber = cleanAbsent;
     const serializedAvatar = window.QuizCharacters.serializeConfig(state.student.avatar);
     saveStudentLocal();
@@ -1163,15 +1341,27 @@
   // ==========================================================================
   // STUDENT INTERACTIVE WAITING ROOM, LIVE SYNC & FOCUSED ARENA
   // ==========================================================================
+  // Adaptive jittered polling: +-550 ms jitter spreads 800-1,000+ devices from 25+ classes so they never
+  // hit the edge in lock-step; bigger rooms, background tabs and errors poll slower automatically.
+  const POLL_JITTER_MS = 550;
+  function jitter(baseMs) {
+    return Math.max(900, Math.round(baseMs + (Math.random() * 2 - 1) * POLL_JITTER_MS));
+  }
+
   function computeStudentPollDelayMs() {
     const backoff = Math.min(6000, Number(state.studentPollFailures || 0) * 1400);
+    const peers = Number((state.room && state.room.peerCount) || 0);
+    const crowdFactor = peers > 120 ? 1.5 : (peers > 60 ? 1.2 : 1);
+    const hiddenFactor = document.hidden ? 2 : 1;
+    let base;
     if (state.player && state.player.status === "locked") {
-      return 2800 + Math.round(Math.random() * 900) + backoff;
+      base = 3000;
+    } else if (state.room && state.room.status === "live" && state.player && state.player.status === "playing") {
+      base = 7500; // answers are pushed by submit_answer; sync only watches teacher commands
+    } else {
+      base = 2800 * crowdFactor;
     }
-    if (state.room && state.room.status === "live" && state.player && state.player.status === "playing") {
-      return 6500 + Math.round(Math.random() * 2500) + backoff;
-    }
-    return 2400 + Math.round(Math.random() * 1400) + backoff;
+    return jitter(base * hiddenFactor) + backoff;
   }
 
   function scheduleNextStudentPoll() {
@@ -1354,7 +1544,7 @@
     const p = state.player;
     $("lobbyPinTag").textContent = "KODE: " + formatPinDisplay(r.pin);
     $("lobbyQuizHeading").textContent = r.quizTitle || "Ruang Kuis";
-    $("lobbySubjectMeta").textContent = `${r.subjectLabel || "Semua Mapel"} · Guru: ${r.hostName || "Guru Pengampu"}`;
+    $("lobbySubjectMeta").textContent = `${r.subjectLabel || "Lintas Kompetensi"} · Guru: ${r.hostName || "Guru Pengampu"}`;
     $("lobbyMyAvatar").innerHTML = window.QuizCharacters.renderSVG(p.characterId, 46, true);
     $("lobbyMyName").textContent = p.name;
     $("lobbyMyClassAndAbsent").textContent = `${p.classCode} · No. Absen ${p.absentNumber || "-"}`;
@@ -1363,17 +1553,10 @@
     const totalPeerCount = Math.max(Number(r.peerCount || 0), peers.length);
     $("lobbyPeerCount").textContent = String(totalPeerCount);
 
-    const maxStageActors = window.innerWidth <= 760 ? 22 : 34;
-    const stagePeers = peers.length > maxStageActors
-      ? [
-          ...peers.filter(x => x.playerId === p.playerId),
-          ...peers.filter(x => x.playerId !== p.playerId).slice(0, maxStageActors - 1)
-        ]
-      : peers;
-
+    // Stage caps itself at QuizCharacters.MAX_STAGE_ACTORS (45) and shows "+N peserta lainnya"
     ensureStudentLobbyStage();
     if (state.studentLobbyStage) {
-      state.studentLobbyStage.syncPeers(stagePeers, p.playerId);
+      state.studentLobbyStage.syncPeers(peers, p.playerId, totalPeerCount);
     }
 
     const grid = $("studentLobbyPeersGrid");
@@ -1505,6 +1688,13 @@
     $("arenaAvatarMini").innerHTML = window.QuizCharacters.renderSVG(state.player.characterId, 36, true);
     $("arenaPlayerName").textContent = state.player.name;
     $("arenaPlayerMeta").textContent = `${state.player.classCode} · Absen ${state.player.absentNumber || "-"}`;
+
+    const scoreTag = $("arenaScoreTag");
+    if (scoreTag) {
+      const pts = state.player.totalPoints;
+      scoreTag.hidden = typeof pts !== "number";
+      if (typeof pts === "number") scoreTag.textContent = `Skor ${formatPoints(pts)}`;
+    }
 
     const w = Number(state.player.warningCount || 0);
     const maxW = Number(state.player.maxWarnings ?? 2);
@@ -1669,6 +1859,9 @@
       iconEl.innerHTML = `<svg width="34" height="34" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="20 6 9 17 4 12"></polyline></svg>`;
     }
 
+    const card = $("arenaIntermissionCard");
+    card.classList.toggle("is-correct", info.mode === "correct");
+    card.classList.toggle("is-wrong", info.mode === "wrong");
     $("intermissionTitle").textContent = info.title;
     $("intermissionSub").textContent = info.subtitle;
     $("intermissionFill").style.width = "100%";
@@ -1749,25 +1942,29 @@
       };
 
       if (res.feedback && res.feedback.mode === "arena_points") {
-        if (res.feedback.isCorrect) {
+        // Only correctness + points come back from the server: the correct option is never revealed.
+        const fb = res.feedback;
+        const totalNow = typeof fb.totalPoints === "number" ? fb.totalPoints : Number(state.player.totalPoints || 0);
+        if (fb.isCorrect) {
           playTone("correct");
           pauseInfo = {
             mode: "correct",
-            title: `Jawaban Benar! +${res.feedback.pointsEarned} Poin`,
-            subtitle: res.feedback.streak > 1
-              ? `Beruntun ${res.feedback.streak} jawaban benar berturut-turut!`
-              : "Pertahankan fokus untuk soal selanjutnya.",
+            title: `Jawaban Benar! +${formatPoints(fb.pointsEarned)}`,
+            subtitle: fb.streak > 1
+              ? `Streak ${fb.streak}x beruntun! Skor kamu sekarang ${formatPoints(totalNow)} poin.`
+              : `Streak 1 · Skor kamu sekarang ${formatPoints(totalNow)} poin.`,
             isLast
           };
         } else {
           playTone("wrong");
           pauseInfo = {
             mode: "wrong",
-            title: timedOut ? "Waktu Habis" : "Belum Tepat",
-            subtitle: "Tetap semangat, bersiap untuk soal selanjutnya.",
+            title: "Jawaban Salah / Belum Tepat",
+            subtitle: `${timedOut ? "Waktu habis. " : ""}Streak kembali ke 0 · Skor kamu saat ini ${formatPoints(totalNow)} poin.`,
             isLast
           };
         }
+        updateArenaHud();
       } else {
         playTone("lock");
       }
@@ -1816,6 +2013,16 @@
     }
   }
 
+  function getStudentReceiptCode(p) {
+    if (p && p.receiptCode && !/^RK-/.test(p.receiptCode)) return p.receiptCode;
+    return RuangKuisReceipt.buildReceiptCode({
+      name: (p && p.name) || state.student.name,
+      classCode: (p && p.classCode) || state.student.classCode,
+      subjectLabel: state.room && state.room.subjectLabel,
+      absentNumber: (p && p.absentNumber) || state.student.absentNumber
+    });
+  }
+
   function renderStudentFinishedView() {
     const p = state.player || {};
     if (document.fullscreenElement && document.exitFullscreen) {
@@ -1825,20 +2032,201 @@
       state.finishedFanfareForPin = state.activePin;
       playTone("finish");
     }
+    const code = getStudentReceiptCode(p);
     $("finishedAvatarBox").innerHTML = window.QuizCharacters.renderSVG(p.characterId || state.student.avatar, 54, true);
-    $("finishedReceiptBadge").textContent = "BUKTI: " + (p.receiptCode || "TERSIMPAN");
+    $("finishedReceiptBadge").textContent = "BUKTI NILAI: " + code;
+    $("finishedReceiptCode").textContent = code;
     $("finishedStudentInfo").textContent = `${p.name || state.student.name} · ${p.classCode || state.student.classCode} · No. Absen ${p.absentNumber || state.student.absentNumber}`;
     $("finishedAnsweredStat").textContent = `${p.answeredCount || 0} / ${p.totalQuestions || 0}`;
     $("finishedWarningStat").textContent = `${p.warningCount || 0} Pelanggaran`;
 
-    if (typeof p.academicScore === "number") {
+    const hasScore = typeof p.academicScore === "number";
+    const statsBox = $("finishedScoreStats");
+    if (hasScore) {
       $("finishedScoreRing").style.setProperty("--pct", Math.max(5, Math.min(100, p.academicScore)) + "%");
       $("finishedRingMain").textContent = String(p.academicScore);
-      $("finishedRingSub").textContent = "dari 100";
+      $("finishedRingSub").textContent = "Nilai Akhir";
+      $("finishedPointsStat").textContent = formatPoints(p.totalPoints);
+      $("finishedCorrectStat").textContent = String(p.correctCount ?? 0);
+      $("finishedWrongStat").textContent = String(p.wrongCount ?? Math.max(0, (p.answeredCount || 0) - (p.correctCount || 0)));
+      const unanswered = Number(p.unansweredCount || 0);
+      $("finishedUnansweredWrap").hidden = unanswered <= 0;
+      $("finishedUnansweredStat").textContent = String(unanswered);
+      statsBox.hidden = false;
+      $("finishedSecrecyNote").textContent = "Nilai sudah tercatat di Tabel Nilai Guru. Kunci jawaban tetap dirahasiakan hingga sesi ditutup.";
     } else {
       $("finishedScoreRing").style.setProperty("--pct", "100%");
       $("finishedRingMain").textContent = "OK";
       $("finishedRingSub").textContent = "tersimpan";
+      statsBox.hidden = true;
+      $("finishedSecrecyNote").textContent = "Mode ujian tertutup: nilai diumumkan Guru setelah sesi ditutup.";
+    }
+  }
+
+  // --------------------------------------------------------------------------
+  // "BUKTI NILAI" PNG CARD (HTML5 Canvas) -> [KODE_BUKTI_NILAI].png
+  // --------------------------------------------------------------------------
+  function svgToImage(svgStr) {
+    return new Promise((resolve, reject) => {
+      const img = new Image();
+      img.onload = () => resolve(img);
+      img.onerror = reject;
+      img.src = "data:image/svg+xml;charset=utf-8," + encodeURIComponent(svgStr);
+    });
+  }
+
+  function roundRectPath(ctx, x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
+  }
+
+  function fitText(ctx, text, maxWidth) {
+    let t = String(text || "");
+    if (ctx.measureText(t).width <= maxWidth) return t;
+    while (t.length > 1 && ctx.measureText(t + "…").width > maxWidth) t = t.slice(0, -1);
+    return t + "…";
+  }
+
+  async function buildReceiptCanvas() {
+    const p = state.player || {};
+    const r = state.room || {};
+    const code = getStudentReceiptCode(p);
+    const W = 1080;
+    const H = 1350;
+    const canvas = document.createElement("canvas");
+    canvas.width = W;
+    canvas.height = H;
+    const ctx = canvas.getContext("2d");
+    const font = (weight, size) => `${weight} ${size}px "Plus Jakarta Sans", "Outfit", system-ui, sans-serif`;
+    const mono = (weight, size) => `${weight} ${size}px "JetBrains Mono", ui-monospace, monospace`;
+
+    // Background
+    const bg = ctx.createLinearGradient(0, 0, W, H);
+    bg.addColorStop(0, "#4920c3");
+    bg.addColorStop(0.6, "#6941eb");
+    bg.addColorStop(1, "#8954fa");
+    ctx.fillStyle = bg;
+    ctx.fillRect(0, 0, W, H);
+    ctx.fillStyle = "rgba(255,255,255,0.08)";
+    ctx.beginPath();
+    ctx.arc(W - 120, 140, 260, 0, Math.PI * 2);
+    ctx.fill();
+
+    // Header
+    ctx.fillStyle = "#ffffff";
+    ctx.font = font(800, 40);
+    ctx.fillText("RuangKuis · SMK Bina Bangsa", 72, 110);
+    ctx.font = font(650, 26);
+    ctx.fillStyle = "#e6ddff";
+    ctx.fillText("BUKTI NILAI RESMI", 72, 152);
+
+    // Card
+    roundRectPath(ctx, 56, 196, W - 112, H - 270, 40);
+    ctx.fillStyle = "#ffffff";
+    ctx.fill();
+
+    // Avatar
+    try {
+      const QC = window.QuizCharacters;
+      const svg = QC.renderAvatarSVG(p.characterId || state.student.avatar, { mode: "full", size: 300, decorative: true });
+      const img = await svgToImage(svg);
+      ctx.fillStyle = "#f0ebff";
+      roundRectPath(ctx, 96, 236, 320, 430, 30);
+      ctx.fill();
+      ctx.drawImage(img, 106, 248, 300, 412);
+    } catch (e) {}
+
+    // Score block
+    const hasScore = typeof p.academicScore === "number";
+    ctx.fillStyle = "#6538e8";
+    ctx.font = font(700, 30);
+    ctx.fillText("NILAI AKHIR", 470, 300);
+    ctx.font = font(800, 190);
+    ctx.fillText(hasScore ? String(p.academicScore) : "—", 462, 470);
+    ctx.font = font(650, 28);
+    ctx.fillStyle = "#5c5677";
+    ctx.fillText(hasScore ? "dari 100" : "diumumkan Guru", 476, 515);
+
+    const stat = (label, value, x, y, color) => {
+      ctx.fillStyle = "#f6f3ff";
+      roundRectPath(ctx, x, y, 170, 112, 20);
+      ctx.fill();
+      ctx.fillStyle = "#5c5677";
+      ctx.font = font(650, 22);
+      ctx.fillText(label, x + 20, y + 38);
+      ctx.fillStyle = color;
+      ctx.font = font(800, 42);
+      ctx.fillText(fitText(ctx, value, 140), x + 20, y + 90);
+    };
+    stat("Skor Poin", hasScore ? formatPoints(p.totalPoints) : "-", 470, 548, "#2b2350");
+    stat("Benar", hasScore ? String(p.correctCount ?? 0) : "-", 654, 548, "#06715f");
+    stat("Salah", hasScore ? String(p.wrongCount ?? 0) : "-", 838, 548, "#b32646");
+
+    // Identity rows
+    const rows = [
+      ["Nama", p.name || state.student.name],
+      ["Kelas", `${p.classCode || state.student.classCode} · No. Absen ${p.absentNumber || state.student.absentNumber}`],
+      ["Mapel", r.subjectLabel || "-"],
+      ["Kuis", r.quizTitle || "-"],
+      ["Waktu", new Date(p.finishedAt || Date.now()).toLocaleString("id-ID", { dateStyle: "long", timeStyle: "short", timeZone: "Asia/Jakarta" }) + " WIB"]
+    ];
+    let y = 760;
+    rows.forEach(([k, v]) => {
+      ctx.fillStyle = "#8a83a8";
+      ctx.font = font(650, 26);
+      ctx.fillText(k, 96, y);
+      ctx.fillStyle = "#1d1838";
+      ctx.font = font(750, 32);
+      ctx.fillText(fitText(ctx, v, 700), 270, y);
+      y += 62;
+    });
+
+    // Code
+    ctx.fillStyle = "#1d1838";
+    roundRectPath(ctx, 96, 1090, W - 192, 120, 24);
+    ctx.fill();
+    ctx.fillStyle = "#b9a7ff";
+    ctx.font = font(650, 22);
+    ctx.fillText("KODE BUKTI NILAI", 130, 1132);
+    ctx.fillStyle = "#ffe661";
+    ctx.font = mono(800, 50);
+    ctx.fillText(fitText(ctx, code, W - 260), 130, 1186);
+
+    ctx.fillStyle = "#e6ddff";
+    ctx.font = font(600, 22);
+    ctx.fillText(`PIN ${formatPinDisplay(r.pin || state.activePin)} · Tunjukkan kartu ini ke Guru bila diminta.`, 72, H - 34);
+    return { canvas, code };
+  }
+
+  async function downloadReceiptPng() {
+    const btn = $("btnDownloadReceiptPng");
+    if (btn) btn.disabled = true;
+    try {
+      if (document.fonts && document.fonts.ready) await document.fonts.ready;
+      const { canvas, code } = await buildReceiptCanvas();
+      const filename = `${code}.png`;
+      const blob = await new Promise(res => canvas.toBlob(res, "image/png"));
+      if (!blob) throw new Error("Canvas kosong");
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => {
+        URL.revokeObjectURL(url);
+        if (a.parentNode) a.parentNode.removeChild(a);
+      }, 1200);
+      showToast("Bukti Nilai diunduh: " + filename);
+    } catch (err) {
+      showToast("Gagal membuat gambar Bukti Nilai. Coba lagi.");
+    } finally {
+      if (btn) btn.disabled = false;
     }
   }
 
@@ -1848,8 +2236,7 @@
   function switchAuthTab(mode) {
     const map = {
       login: ["authTabLogin", "formTeacherLogin"],
-      register: ["authTabRegister", "formTeacherRegister"],
-      admin: ["authTabAdmin", "formTeacherAdminPin"]
+      register: ["authTabRegister", "formTeacherRegister"]
     };
     Object.keys(map).forEach(k => {
       const [btnId, formId] = map[k];
@@ -1881,7 +2268,7 @@
 
     $("teacherAuthGate").hidden = true;
     $("teacherWorkspace").hidden = false;
-    $("teacherWelcomeSub").textContent = `Pengajar: ${state.teacher.name} (${state.teacher.subject || "Semua Mata Pelajaran"})`;
+    $("teacherWelcomeSub").textContent = `Pengajar: ${state.teacher.name} (${state.teacher.subject || "Lintas Kompetensi"})`;
     await loadTeacherOverview();
   }
 
@@ -1931,32 +2318,13 @@
     }
   }
 
-  async function handleTeacherAdminPinSubmit(e) {
-    e.preventDefault();
-    const teacherName = $("inputTeacherName").value.trim() || "Admin Sekolah";
-    const pin = $("inputTeacherPin").value.trim();
-    if (!pin) {
-      showToast("Masukkan PIN Admin Sekolah.");
-      return;
-    }
-    try {
-      const res = await apiPost({ action: "teacher_login", pin, teacherName });
-      applyTeacherAuthResult(res);
-      $("inputTeacherPin").value = "";
-      showToast("Masuk sebagai " + res.teacherName);
-      await loadTeacherOverview();
-    } catch (err) {
-      showToast(err.message || "PIN Admin tidak sesuai.");
-    }
-  }
-
   function applyTeacherAuthResult(res) {
     state.teacher = {
       token: res.teacherToken,
       teacherId: res.teacherId || "admin_school",
       username: res.username || "admin",
       name: res.teacherName || "Guru",
-      subject: res.subject || "Semua Mata Pelajaran",
+      subject: res.subject || "Lintas Kompetensi",
       isAdmin: Boolean(res.isAdmin)
     };
     saveTeacherLocal();
@@ -2141,7 +2509,7 @@
 
     $("builderQuizId").value = existing ? existing.id : "";
     $("builderQuizTitle").value = src ? src.title || "" : "";
-    $("builderQuizSubject").value = src ? src.subjectLabel || "" : (state.teacher.subject !== "Semua Mata Pelajaran" ? state.teacher.subject : "");
+    $("builderQuizSubject").value = src ? src.subjectLabel || "" : (state.teacher.subject !== "Lintas Kompetensi" ? state.teacher.subject : "");
     $("builderQuizGrade").value = src ? src.gradeLevel || "" : "";
     $("builderQuizDesc").value = src ? src.description || "" : "";
     $("builderQuizKkm").value = src ? Number(src.kkm ?? 75) : 75;
@@ -2471,7 +2839,7 @@
     } else {
       openQuizBuilderModal("", {
         title: d.meta.title || "Kuis dari Naskah Word",
-        subjectLabel: d.meta.subjectLabel || (state.teacher.subject !== "Semua Mata Pelajaran" ? state.teacher.subject : ""),
+        subjectLabel: d.meta.subjectLabel || (state.teacher.subject !== "Lintas Kompetensi" ? state.teacher.subject : ""),
         gradeLevel: d.meta.gradeLevel || "",
         kkm: 75,
         description: `Diimpor dari naskah Word (${d.questions.length} soal).`,
@@ -2600,10 +2968,18 @@
         await fetchActiveTeacherRoomDetail();
       }
       if (state.mode === "teacher" && state.teacherTab === "live" && state.activeTeacherPin) {
-        state.teacherPollTimer = setTimeout(tick, 3200);
+        state.teacherPollTimer = setTimeout(tick, computeTeacherPollDelayMs());
       }
     };
-    state.teacherPollTimer = setTimeout(tick, 3200);
+    state.teacherPollTimer = setTimeout(tick, computeTeacherPollDelayMs());
+  }
+
+  // Teacher dashboards also poll with jitter; very large rooms (>300 students) poll a bit slower.
+  function computeTeacherPollDelayMs() {
+    const d = state.activeRoomDetail;
+    const n = d && Array.isArray(d.players) ? d.players.length : 0;
+    const base = n > 300 ? 4800 : (n > 120 ? 4000 : 3200);
+    return jitter(document.hidden ? base * 2 : base);
   }
 
   function stopTeacherLivePolling() {
@@ -2645,7 +3021,8 @@
       const res = await apiPost(
         {
           action: "teacher_room_detail",
-          pin: state.activeTeacherPin
+          pin: state.activeTeacherPin,
+          includeAnswers: false
         },
         { maxRetries: 1, timeoutMs: 9000 }
       );
@@ -2758,20 +3135,21 @@
         });
       }
 
+      const stageCap = window.QuizCharacters.MAX_STAGE_ACTORS || 45;
       $("teacherLobbyCount").textContent = String(players.length);
       $("teacherLobbyEmptyHint").textContent = players.length === 0
         ? `Menunggu siswa masuk menggunakan kode ${formatPinDisplay(room.pin)} atau memindai QR di atas...`
-        : (players.length > 36
-            ? `Menampilkan 36 karakter terbaru dari total ${players.length} siswa agar panggung tetap ringan. Tekan Mulai Kuis Sekarang jika seluruh siswa sudah hadir.`
+        : (players.length > stageCap
+            ? `Panggung menampilkan ${stageCap} karakter paling aktif dari total ${players.length} siswa agar tetap ringan. Tekan Mulai Kuis Sekarang jika seluruh siswa sudah hadir.`
             : "Karakter siswa bergerak dan saling menyapa. Tekan Mulai Kuis Sekarang di kanan atas jika seluruh siswa sudah hadir.");
       if (state.teacherLobbyStage) {
-        const visiblePeers = players.length > 36
+        // Most recently active students first; the stage itself caps at 45 and shows "+N peserta lainnya"
+        const visiblePeers = players.length > stageCap
           ? players
               .slice()
               .sort((a, b) => Number(b.lobbyState?.emoteAt || 0) - Number(a.lobbyState?.emoteAt || 0))
-              .slice(0, 36)
           : players;
-        state.teacherLobbyStage.syncPeers(visiblePeers, null);
+        state.teacherLobbyStage.syncPeers(visiblePeers, null, players.length);
       }
       return;
     }
@@ -2796,6 +3174,7 @@
       `<thead><tr><th>Rank</th><th>No. Absen</th><th>Peserta</th><th>Kelas</th><th>Progres</th><th>Poin</th><th>Status</th></tr></thead>` +
       `<tbody>` +
       players
+        .slice(0, 100) // projector board: top 100; the full list is in the paginated Tabel Hasil
         .map(p => {
           const pct = p.totalQuestions ? Math.round((p.answeredCount / p.totalQuestions) * 100) : 0;
           const medalCls = p.rank <= 3 ? ` r${p.rank}` : "";
@@ -2815,7 +3194,10 @@
           );
         })
         .join("") +
-      `</tbody></table></div>`;
+      `</tbody></table></div>` +
+      (players.length > 100
+        ? `<p class="table-more-note">Menampilkan 100 peringkat teratas dari ${players.length} peserta. Buka Tabel Hasil Lengkap untuk semua baris.</p>`
+        : "");
 
     $("btnJumpToResultsTable")?.addEventListener("click", () => {
       state.liveSubTab = "results";
@@ -2972,7 +3354,7 @@
       if (f.honesty === "locked" && p.status !== "locked") return false;
       if (f.search) {
         const q = f.search.toLowerCase();
-        const hay = `${p.name} ${p.classCode} ${p.absentNumber}`.toLowerCase();
+        const hay = `${p.name} ${p.classCode} ${p.absentNumber} ${p.receiptCode || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -2990,6 +3372,21 @@
       // default rank (score desc, points desc)
       return a.rank - b.rank;
     });
+
+    // Fast pagination: rooms above 100 students render 50 rows per page instead of one huge table.
+    const RESULTS_PAGE_SIZE = 50;
+    const paginate = filtered.length > 100;
+    const pageCount = paginate ? Math.ceil(filtered.length / RESULTS_PAGE_SIZE) : 1;
+    const page = Math.min(Math.max(1, Number(state.resultsPage) || 1), pageCount);
+    state.resultsPage = page;
+    const visibleRows = paginate ? filtered.slice((page - 1) * RESULTS_PAGE_SIZE, page * RESULTS_PAGE_SIZE) : filtered;
+    const pagerHtml = paginate
+      ? `<nav class="table-pager" aria-label="Halaman tabel hasil">` +
+        `<button type="button" class="btn plain compact" data-res-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>‹ Sebelumnya</button>` +
+        `<span class="mono">Hal. ${page} / ${pageCount} · baris ${(page - 1) * RESULTS_PAGE_SIZE + 1}–${Math.min(filtered.length, page * RESULTS_PAGE_SIZE)} dari ${filtered.length}</span>` +
+        `<button type="button" class="btn plain compact" data-res-page="${page + 1}" ${page >= pageCount ? "disabled" : ""}>Berikutnya ›</button>` +
+        `</nav>`
+      : "";
 
     const scores = players.map(p => Number(p.academicScore || 0));
     const avgScore = scores.length ? Math.round((scores.reduce((s, n) => s + n, 0) / scores.length) * 10) / 10 : 0;
@@ -3012,7 +3409,7 @@
       `<div class="table-toolbar">` +
       `<div class="table-toolbar-filters">` +
       `<label for="resFilterSearch" class="sr-only">Cari nama atau nomor absen</label>` +
-      `<input type="search" id="resFilterSearch" value="${escapeHtml(f.search)}" placeholder="Cari nama atau absen..." />` +
+      `<input type="search" id="resFilterSearch" value="${escapeHtml(f.search)}" placeholder="Cari nama, absen, kode bukti..." />` +
       `<label for="resFilterClass" class="sr-only">Filter kelas</label>` +
       `<select id="resFilterClass"><option value="ALL">Semua Kelas</option>${uniqueClasses.map(c => `<option value="${escapeHtml(c)}" ${f.classCode === c ? "selected" : ""}>${escapeHtml(c)}</option>`).join("")}</select>` +
       `<label for="resFilterHonesty" class="sr-only">Filter kejujuran</label>` +
@@ -3034,11 +3431,11 @@
       `</div>` +
       `<div class="table-scroll"><table class="data-table">` +
       `<thead><tr>` +
-      `<th>Rank</th><th>Absen</th><th>Nama Peserta</th><th>Kelas</th><th>Benar / Salah</th><th>Nilai (0-100)</th><th>Ketuntasan</th><th>Poin</th><th>Kejujuran</th><th>Durasi</th><th>Rincian</th>` +
+      `<th>Rank</th><th>Absen</th><th>Nama Peserta</th><th>Kelas</th><th>Kode Bukti</th><th>Benar / Salah</th><th>Nilai (0-100)</th><th>Ketuntasan</th><th>Poin</th><th>Kejujuran</th><th>Durasi</th><th>Rincian</th>` +
       `</tr></thead><tbody>` +
       (filtered.length === 0
-        ? `<tr><td colspan="11" style="text-align:center; padding:24px; color:var(--soft);">Tidak ada data siswa sesuai filter saat ini.</td></tr>`
-        : filtered
+        ? `<tr><td colspan="12" style="text-align:center; padding:24px; color:var(--soft);">Tidak ada data siswa sesuai filter saat ini.</td></tr>`
+        : visibleRows
             .map(p => {
               const medalCls = p.rank <= 3 ? ` r${p.rank}` : "";
               const passTag = p.academicScore >= kkm
@@ -3053,8 +3450,9 @@
                 `<tr class="${p.status === "locked" ? "row-locked" : ""}">` +
                 `<td><span class="rank-medal${medalCls}">#${p.rank}</span></td>` +
                 `<td class="mono" style="font-weight:750;">${escapeHtml(p.absentNumber || "-")}</td>` +
-                `<td><div style="display:flex; align-items:center; gap:9px;">${window.QuizCharacters.renderSVG(p.characterId, 32, true)}<strong>${escapeHtml(p.name)}</strong></div></td>` +
-                `<td>${escapeHtml(p.classCode)}</td>` +
+                `<td><div style="display:flex; align-items:center; gap:9px;">${window.QuizCharacters.renderSVG(p.characterId, 32, true)}<strong class="nowrap-cell">${escapeHtml(p.name)}</strong></div></td>` +
+                `<td class="nowrap-cell">${escapeHtml(p.classCode)}</td>` +
+                `<td class="mono receipt-cell">${escapeHtml(p.receiptCode || "-")}</td>` +
                 `<td class="mono"><span style="color:var(--green); font-weight:750;">${p.correctCount}B</span> / <span style="color:var(--red); font-weight:750;">${p.wrongCount}S</span> <span style="color:var(--soft);">(${p.answeredCount}/${p.totalQuestions})</span></td>` +
                 `<td class="mono" style="font-size:16px; font-weight:800; color:${p.academicScore >= kkm ? "var(--purple)" : "var(--red)"};">${p.academicScore}</td>` +
                 `<td>${passTag}</td>` +
@@ -3066,23 +3464,44 @@
               );
             })
             .join("")) +
-      `</tbody></table></div>`;
+      `</tbody></table></div>` +
+      pagerHtml;
 
+    const rerenderFromFilter = () => {
+      state.resultsPage = 1;
+      renderLiveResultsTablePanel(room, players);
+    };
     $("resFilterSearch").addEventListener("input", e => {
       state.resultsFilter.search = e.target.value;
-      renderLiveResultsTablePanel(room, players);
+      const caret = e.target.selectionStart;
+      rerenderFromFilter();
+      const again = $("resFilterSearch");
+      if (again) {
+        again.focus();
+        try {
+          again.setSelectionRange(caret, caret);
+        } catch (err) {}
+      }
     });
     $("resFilterClass").addEventListener("change", e => {
       state.resultsFilter.classCode = e.target.value;
-      renderLiveResultsTablePanel(room, players);
+      rerenderFromFilter();
     });
     $("resFilterHonesty").addEventListener("change", e => {
       state.resultsFilter.honesty = e.target.value;
-      renderLiveResultsTablePanel(room, players);
+      rerenderFromFilter();
     });
     $("resSortBy").addEventListener("change", e => {
       state.resultsFilter.sortBy = e.target.value;
-      renderLiveResultsTablePanel(room, players);
+      rerenderFromFilter();
+    });
+    panel.querySelectorAll("[data-res-page]").forEach(btn => {
+      btn.addEventListener("click", () => {
+        state.resultsPage = Number(btn.getAttribute("data-res-page")) || 1;
+        renderLiveResultsTablePanel(room, players);
+        const tableTop = panel.querySelector(".table-toolbar");
+        if (tableTop && tableTop.scrollIntoView) tableTop.scrollIntoView({ block: "nearest" });
+      });
     });
     panel.querySelectorAll("[data-inspect-pid]").forEach(btn => {
       btn.addEventListener("click", () => openPlayerDetailModal(btn.getAttribute("data-inspect-pid")));
@@ -3142,9 +3561,17 @@
     }
   }
 
-  function openPlayerDetailModal(playerId) {
-    const detail = state.activeRoomDetail;
-    if (!detail) return;
+  async function openPlayerDetailModal(playerId) {
+    let detail = state.activeRoomDetail;
+    if (!detail || !detail.room) return;
+    if (!detail.includesAnswers) {
+      try {
+        detail = await getRoomDetailForExport(detail.room.pin);
+      } catch (err) {
+        showToast("Gagal memuat rincian jawaban: " + err.message);
+        return;
+      }
+    }
     const p = (detail.players || []).find(x => x.playerId === playerId);
     if (!p) return;
 
@@ -3179,11 +3606,12 @@
     $("modalPlayerDetailTitle").textContent = `${p.name} (${p.classCode}, Absen ${p.absentNumber}) · Nilai: ${p.academicScore}`;
     $("modalPlayerDetailBody").innerHTML =
       `<div style="margin-bottom:14px; font-size:13.5px; display:flex; gap:12px; flex-wrap:wrap;">` +
+      `<span>Kode Bukti: <strong class="mono">${escapeHtml(p.receiptCode || "-")}</strong></span>` +
       `<span>Benar: <strong class="mono">${p.correctCount}/${p.totalQuestions}</strong></span>` +
       `<span>Poin: <strong class="mono">${p.totalPoints}</strong></span>` +
       `<span>Durasi: <strong class="mono">${formatDurationSec(p.durationSec)}</strong></span>` +
       `</div>` +
-      `<h3 style="font-size:16px; margin-bottom:8px;">Riwayat Deteksi Kecurangan (${p.violations.length})</h3>` +
+      `<h3 style="font-size:16px; margin-bottom:8px;">Riwayat Deteksi Kecurangan (${p.violationCount ?? (p.violations || []).length})</h3>` +
       violationsHtml +
       `<h3 style="font-size:16px; margin:14px 0 8px;">Rincian Jawaban per Soal</h3>` +
       `<div class="table-scroll"><table class="data-table"><thead><tr><th>No</th><th>Pertanyaan</th><th>Hasil</th><th>Waktu</th></tr></thead><tbody>${questionsHtml}</tbody></table></div>`;
@@ -3247,11 +3675,11 @@
     });
   }
 
+  // Exports & per-student inspection need the full payload (answers + question list).
   async function getRoomDetailForExport(pin) {
-    if (state.activeRoomDetail && state.activeRoomDetail.room && state.activeRoomDetail.room.pin === pin) {
-      return state.activeRoomDetail;
-    }
-    return apiPost({ action: "teacher_room_detail", pin });
+    const cur = state.activeRoomDetail;
+    if (cur && cur.room && cur.room.pin === pin && cur.includesAnswers) return cur;
+    return apiPost({ action: "teacher_room_detail", pin, includeAnswers: true });
   }
 
   async function exportRoomToExcel(pin) {
@@ -3283,9 +3711,10 @@
       const detail = await getRoomDetailForExport(pin);
       const kkm = Number(detail.room.kkm ?? 75);
       const csvCell = v => `"${String(v ?? "").replace(/"/g, '""')}"`;
-      const header = ["Rank", "No Absen", "Nama Peserta", "Kelas", "Benar", "Salah", "Total Soal", "Nilai (0-100)", "Ketuntasan", "Poin", "Pelanggaran", "Status", "Durasi (detik)"];
+      const header = ["Rank", "Kode Bukti Nilai", "No Absen", "Nama Peserta", "Kelas", "Benar", "Salah", "Total Soal", "Nilai (0-100)", "Ketuntasan", "Poin", "Pelanggaran", "Status", "Durasi (detik)"];
       const rows = (detail.players || []).map(p => [
         p.rank,
+        p.receiptCode || "",
         p.absentNumber || "-",
         p.name,
         p.classCode,
@@ -3490,11 +3919,10 @@
     });
     $("inputStudentAbsent").addEventListener("input", updateProfileLivePreview);
     $("btnRandomizeAvatar").addEventListener("click", () => {
-      state.student.avatar = window.QuizCharacters.randomConfig();
-      saveStudentLocal();
-      renderAvatarCustomizerControls();
-      updateProfileLivePreview();
+      applyAvatarChange(window.QuizCharacters.randomConfig());
     });
+    $("btnResetAvatar").addEventListener("click", resetAvatarToDefault);
+    $("avatarWardrobe").addEventListener("click", handleWardrobeClick);
     $("btnBackToEntry").addEventListener("click", () => showView("viewStudentEntry"));
     $("formStudentProfile").addEventListener("submit", submitProfileAndEnterRoom);
 
@@ -3549,6 +3977,7 @@
       } catch (e) {}
     });
 
+    $("btnDownloadReceiptPng").addEventListener("click", downloadReceiptPng);
     $("btnReturnHomeFromFinish").addEventListener("click", () => {
       stopStudentPolling();
       state.activePin = "";
@@ -3559,10 +3988,8 @@
     // Multi-Teacher Auth
     $("authTabLogin").addEventListener("click", () => switchAuthTab("login"));
     $("authTabRegister").addEventListener("click", () => switchAuthTab("register"));
-    $("authTabAdmin").addEventListener("click", () => switchAuthTab("admin"));
     $("formTeacherLogin").addEventListener("submit", handleTeacherLoginSubmit);
     $("formTeacherRegister").addEventListener("submit", handleTeacherRegisterSubmit);
-    $("formTeacherAdminPin").addEventListener("submit", handleTeacherAdminPinSubmit);
     $("btnTeacherLogout").addEventListener("click", logoutTeacher);
 
     // Teacher Workspace Tabs

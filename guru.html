@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
   <title>Studio Guru · RuangKuis · SMK Bina Bangsa</title>
-  <meta name="description" content="RuangKuis SMK Bina Bangsa: platform kuis kelas live multi-guru semua mata pelajaran bergaya Wayground dengan impor soal Word (.docx), ruang tunggu karakter siswa SMA/SMK interaktif, pengawas layar anti-curang, dan rekap hasil tabel lengkap." />
+  <meta name="description" content="RuangKuis SMK Bina Bangsa: Live Assessment Engine untuk evaluasi kelas interaktif dan real-time, dengan impor soal Word (.docx), studio karakter siswa, ProctorGuard anti-curang, dan Bukti Nilai resmi." />
   <meta name="theme-color" content="#6538e8" />
   <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
@@ -17,17 +17,17 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@600;700;800&family=Outfit:wght@600;700;800&family=Plus+Jakarta+Sans:wght@500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="/quiz.css?v=20261210e" />
+  <link rel="stylesheet" href="/quiz.css?v=20261214i" />
 
-  <script src="/assets/bina-bangsa-seed.js?v=20261126a" defer></script>
-  <script src="/assets/bina-bangsa-db.js?v=20261126a" defer></script>
-  <script src="/assets/excel-report-exporter.js?v=20261210a" defer></script>
-  <script src="/quiz-qrcode.js?v=20261210a" defer></script>
-  <script src="/quiz-docx.js?v=20261210a" defer></script>
-  <script src="/quiz-audio.js?v=20261210e" defer></script>
-  <script src="/quiz-characters.js?v=20261210e" defer></script>
-  <script src="/quiz-anticheat.js?v=20261210e" defer></script>
-  <script src="/quiz-app.js?v=20261210e" defer></script>
+  <script src="/assets/bina-bangsa-seed.js?v=20261214i" defer></script>
+  <script src="/assets/bina-bangsa-db.js?v=20261214i" defer></script>
+  <script src="/assets/excel-report-exporter.js?v=20261214i" defer></script>
+  <script src="/quiz-qrcode.js?v=20261214i" defer></script>
+  <script src="/quiz-docx.js?v=20261214i" defer></script>
+  <script src="/quiz-audio.js?v=20261214i" defer></script>
+  <script src="/quiz-characters.js?v=20261214i" defer></script>
+  <script src="/quiz-anticheat.js?v=20261214i" defer></script>
+  <script src="/quiz-app.js?v=20261214i" defer></script>
 </head>
 <body data-screen="start" data-entry="guru">
   <!-- Inline SVG Icon Sprite (matching kuis-sas-pav.html crisp line geometry) -->
@@ -136,18 +136,18 @@
           <div class="kicker">
             <span class="glass">
               <svg class="ico" aria-hidden="true" style="fill:currentColor"><use href="#i-Zap"></use></svg>
-              Kuis Live Kelas
+              Live Assessment Engine
             </span>
             <span class="hero-dot"></span>
-            Semua Guru &amp; Mata Pelajaran
+            SMK Bina Bangsa
           </div>
           <h1 id="entryHeading" tabindex="-1">
-            Ruang Kuis<br><span>Semua</span> Mapel<svg class="accent" viewBox="0 0 52 51" fill="none" aria-hidden="true"><path d="M6 21 13 4M19 27 38 15M21 39l21 2" stroke="currentColor" stroke-width="5" stroke-linecap="round"/></svg>
+            Evaluasi Kelas<br><span>Interaktif</span> &amp; Real-Time<svg class="accent" viewBox="0 0 52 51" fill="none" aria-hidden="true"><path d="M6 21 13 4M19 27 38 15M21 39l21 2" stroke="currentColor" stroke-width="5" stroke-linecap="round"/></svg>
           </h1>
           <div class="meta">
-            <span><svg class="ico" aria-hidden="true"><use href="#i-BookOpen"></use></svg>Semua mata pelajaran</span>
-            <span><svg class="ico" aria-hidden="true"><use href="#i-Users"></use></svg>Ruang tunggu karakter</span>
-            <span><svg class="ico" aria-hidden="true"><use href="#i-Zap"></use></svg>Masuk cepat tanpa Gmail</span>
+            <span><svg class="ico" aria-hidden="true"><use href="#i-Zap"></use></svg>Sinkronisasi Edge Real-Time</span>
+            <span><svg class="ico" aria-hidden="true"><use href="#i-ShieldCheck"></use></svg>ProctorGuard Anti-Curang</span>
+            <span><svg class="ico" aria-hidden="true"><use href="#i-Users"></use></svg>Studio Karakter Interaktif</span>
           </div>
         </div>
 
@@ -195,7 +195,7 @@
 
           <div class="save-info">
             <svg class="ico" aria-hidden="true"><use href="#i-ShieldCheck"></use></svg>
-            Langsung masuk pakai nama, kelas, dan nomor absen tanpa wajib login Gmail.
+            Masuk dengan nama, kelas, dan nomor absen. Nilai Anda tercatat dengan Kode Bukti Nilai resmi.
           </div>
         </section>
 
@@ -276,12 +276,16 @@
               <div>
                 <div style="font-weight:800; font-size:17px;" id="profilePreviewName">Nama Siswa</div>
                 <div style="font-size:12.5px; color:var(--soft); font-weight:600;" id="profilePreviewMeta">Kelas · No. Absen</div>
-                <div style="font-size:12px; color:var(--purple); font-weight:700; margin-top:4px;" id="profileCharSummary">Seragam Putih Abu-Abu</div>
+                <div style="font-size:12px; color:var(--purple); font-weight:700; margin-top:4px;" id="profileCharSummary">Seragam OSIS</div>
               </div>
-              <button type="button" class="btn plain compact wide" id="btnRandomizeAvatar">
-                <svg class="ico" aria-hidden="true"><use href="#i-Shuffle"></use></svg>
-                Acak Gaya Karakter
-              </button>
+              <div class="ward-actions">
+                <button type="button" class="btn plain compact" id="btnRandomizeAvatar">
+                  <span aria-hidden="true">🎲</span> Acak Gaya
+                </button>
+                <button type="button" class="btn plain compact" id="btnResetAvatar">
+                  <span aria-hidden="true">↺</span> Reset
+                </button>
+              </div>
             </div>
           </div>
 
@@ -301,18 +305,11 @@
                 <label for="inputStudentClass">Kelas <em>*</em></label>
                 <div class="control">
                   <svg class="ico" aria-hidden="true"><use href="#i-GraduationCap"></use></svg>
-                  <input type="text" id="inputStudentClass" data-rk-suggest="allClassesDatalist" placeholder="Mis. XI TKJ 1 / X DKV 2" maxlength="32" autocomplete="off" required />
+                  <input type="text" id="inputStudentClass" data-rk-suggest="allClassesDatalist" placeholder="Mis. XI DKV 1 / X MPLB 2" maxlength="32" autocomplete="off" required />
                   <datalist id="allClassesDatalist">
-                    <option value="X DKV 1"></option><option value="X DKV 2"></option><option value="X DKV 3"></option>
-                    <option value="XI DKV 1"></option><option value="XI DKV 2"></option><option value="XI DKV 3"></option>
-                    <option value="XII DKV 1"></option><option value="XII DKV 2"></option>
-                    <option value="X TKJ 1"></option><option value="X TKJ 2"></option><option value="XI TKJ 1"></option><option value="XI TKJ 2"></option><option value="XII TKJ 1"></option>
-                    <option value="X RPL 1"></option><option value="XI RPL 1"></option><option value="XII RPL 1"></option>
-                    <option value="X AKL 1"></option><option value="XI AKL 1"></option><option value="XII AKL 1"></option>
-                    <option value="X MPLB 1"></option><option value="XI MPLB 1"></option><option value="XII MPLB 1"></option>
-                    <option value="X BDP 1"></option><option value="XI BDP 1"></option><option value="XII BDP 1"></option>
-                    <option value="X IPA 1"></option><option value="XI IPA 1"></option><option value="XII IPA 1"></option>
-                    <option value="X IPS 1"></option><option value="XI IPS 1"></option><option value="XII IPS 1"></option>
+                    <option value="X DKV 1"></option><option value="X DKV 2"></option><option value="X DKV 3"></option><option value="X MPLB 1"></option><option value="X MPLB 2"></option><option value="X PM 1"></option><option value="X PM 2"></option><option value="X AKL 1"></option><option value="X AKL 2"></option>
+                    <option value="XI DKV 1"></option><option value="XI DKV 2"></option><option value="XI DKV 3"></option><option value="XI MPLB 1"></option><option value="XI MPLB 2"></option><option value="XI PM 1"></option><option value="XI PM 2"></option><option value="XI AKL 1"></option><option value="XI AKL 2"></option>
+                    <option value="XII DKV 1"></option><option value="XII DKV 2"></option><option value="XII DKV 3"></option><option value="XII MPLB 1"></option><option value="XII MPLB 2"></option><option value="XII PM 1"></option><option value="XII PM 2"></option><option value="XII AKL 1"></option><option value="XII AKL 2"></option>
                   </datalist>
                 </div>
               </div>
@@ -326,46 +323,17 @@
               </div>
             </div>
 
-            <!-- Character Customizer Options -->
-            <div style="display:grid; gap:14px; padding-top:6px; border-top:1px solid var(--line);">
-              <div class="customizer-pair-grid">
-                <div class="customizer-group">
-                  <div class="customizer-title"><span>1. Jenis Kelamin</span></div>
-                  <div class="chip-row" id="avatarGenderRow" role="group" aria-label="Pilih Jenis Kelamin"></div>
-                </div>
-
-                <div class="customizer-group" id="avatarBottomGroup">
-                  <div class="customizer-title"><span>Seragam Bawahan (Abu-Abu)</span></div>
-                  <div class="chip-row" id="avatarBottomRow" role="group" aria-label="Pilih Seragam Bawahan"></div>
+            <!-- "Lemari Dandan" Dress-Up Wardrobe (6 tabs, visual swatch cards) -->
+            <div class="wardrobe" id="avatarWardrobe">
+              <div class="wardrobe-head">
+                <div>
+                  <h2 class="wardrobe-title">Lemari Dandan</h2>
+                  <p class="wardrobe-sub">Pilih kartu untuk mengganti gaya. Pratinjau di samping langsung berubah.</p>
                 </div>
               </div>
-
-              <div class="customizer-group">
-                <div class="customizer-title"><span>2. Gaya Rambut / Hijab</span></div>
-                <div class="chip-row" id="avatarHairRow" role="group" aria-label="Pilih Gaya Rambut"></div>
-              </div>
-
-              <div class="customizer-pair-grid">
-                <div class="customizer-group">
-                  <div class="customizer-title"><span>Warna Kulit</span></div>
-                  <div class="chip-row" id="avatarSkinRow" role="group" aria-label="Pilih Warna Kulit"></div>
-                </div>
-
-                <div class="customizer-group" id="avatarHairColorGroup">
-                  <div class="customizer-title"><span>Warna Rambut</span></div>
-                  <div class="chip-row" id="avatarHairColorRow" role="group" aria-label="Pilih Warna Rambut"></div>
-                </div>
-              </div>
-
-              <div class="customizer-group">
-                <div class="customizer-title"><span>3. Kacamata</span></div>
-                <div class="chip-row" id="avatarGlassesRow" role="group" aria-label="Pilih Kacamata"></div>
-              </div>
-
-              <div class="customizer-group">
-                <div class="customizer-title"><span>4. Ekspresi Wajah</span></div>
-                <div class="chip-row" id="avatarExprRow" role="group" aria-label="Pilih Ekspresi Wajah"></div>
-              </div>
+              <div class="ward-preset-row" id="avatarPresetRow" role="group" aria-label="Preset gaya sekali klik"></div>
+              <div class="ward-tabs" id="avatarWardrobeTabs" role="tablist" aria-label="Kategori Lemari Dandan"></div>
+              <div class="ward-panel" id="avatarWardrobePanel" role="tabpanel"></div>
             </div>
 
             <p id="profileFormError" style="color:var(--red); font-size:13.5px; font-weight:650;" role="alert" hidden></p>
@@ -401,7 +369,7 @@
             <div id="lobbyMyAvatar"></div>
             <div style="min-width:0;">
               <div style="font-weight:800; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;" id="lobbyMyName">Nama Siswa</div>
-              <div style="font-size:12px; color:#f1ecff;" id="lobbyMyClassAndAbsent">XI TKJ 1 · Absen 14</div>
+              <div style="font-size:12px; color:#f1ecff;" id="lobbyMyClassAndAbsent">XI DKV 1 · Absen 14</div>
             </div>
           </div>
           <div class="lobby-hero-btns">
@@ -445,11 +413,12 @@
           <div class="who">
             <div id="arenaAvatarMini"></div>
             <strong id="arenaPlayerName">Peserta</strong>
-            <span class="who-meta" id="arenaPlayerMeta">XI TKJ 1 · Absen 14</span>
+            <span class="who-meta" id="arenaPlayerMeta">XI DKV 1 · Absen 14</span>
           </div>
 
           <div class="progress-numbers">
             <span id="arenaProgressTag" class="mono">Soal 1 / 10</span>
+            <span id="arenaScoreTag" class="tag tag-score mono" hidden aria-live="polite">Skor 0</span>
             <span id="arenaProctorTag" class="tag tag-success">Aman 0/2</span>
             <div class="timer" id="arenaTimerBox">
               <svg class="ico" aria-hidden="true"><use href="#i-Timer"></use></svg>
@@ -564,7 +533,7 @@
           </div>
         </div>
         <div class="result-intro">
-          <span class="glass mono" id="finishedReceiptBadge">KODE BUKTI</span>
+          <span class="glass mono" id="finishedReceiptBadge">BUKTI NILAI</span>
           <h1 id="finishedHeading" tabindex="-1">Kuis Selesai Dikerjakan</h1>
           <p style="font-weight:600; color:#f2edff;" id="finishedStudentInfo">Nama · Kelas · No. Absen</p>
           <div class="meta" style="margin-top:12px;">
@@ -575,17 +544,31 @@
         <img class="trophy" src="/assets/trophy-3d.webp" alt="" width="168" height="168" />
       </div>
 
-      <div class="panel" style="margin-top:20px; display:flex; align-items:center; justify-content:space-between; gap:14px; flex-wrap:wrap;">
-        <div style="display:flex; align-items:center; gap:12px;">
+      <div class="finished-stats" id="finishedScoreStats" hidden>
+        <div class="finished-stat"><span class="finished-stat-label">Total Skor Poin</span><strong class="mono" id="finishedPointsStat">0</strong></div>
+        <div class="finished-stat is-correct"><span class="finished-stat-label">Benar</span><strong class="mono" id="finishedCorrectStat">0</strong></div>
+        <div class="finished-stat is-wrong"><span class="finished-stat-label">Salah</span><strong class="mono" id="finishedWrongStat">0</strong></div>
+        <div class="finished-stat" id="finishedUnansweredWrap" hidden><span class="finished-stat-label">Tidak Dijawab</span><strong class="mono" id="finishedUnansweredStat">0</strong></div>
+      </div>
+
+      <div class="panel finished-receipt-panel">
+        <div class="finished-receipt-id">
           <div id="finishedAvatarBox"></div>
-          <div>
-            <div style="font-weight:750; font-size:15px;">Hasil Anda telah direkam ke Tabel Nilai Guru</div>
-            <div style="font-size:13px; color:var(--soft);">Soal dan kunci jawaban dijaga kerahasiaannya hingga sesi ditutup oleh Guru.</div>
+          <div style="min-width:0;">
+            <div class="finished-receipt-label">Kode Bukti Nilai</div>
+            <div class="finished-receipt-code mono" id="finishedReceiptCode">-</div>
+            <div style="font-size:13px; color:var(--soft);" id="finishedSecrecyNote">Nilai sudah tercatat di Tabel Nilai Guru.</div>
           </div>
         </div>
-        <button type="button" class="btn primary" id="btnReturnHomeFromFinish">
-          Kembali ke Halaman Awal
-        </button>
+        <div class="finished-actions">
+          <button type="button" class="btn primary" id="btnDownloadReceiptPng">
+            <svg class="ico" aria-hidden="true"><use href="#i-ShieldCheck"></use></svg>
+            Unduh Bukti Nilai (.PNG)
+          </button>
+          <button type="button" class="btn plain" id="btnReturnHomeFromFinish">
+            Kembali ke Halaman Awal
+          </button>
+        </div>
       </div>
     </section>
 
@@ -599,14 +582,13 @@
           <span class="badge-icon"><svg class="ico" aria-hidden="true"><use href="#i-Lock"></use></svg></span>
           <div>
             <h1 style="font-size:24px;" id="teacherGateHeading">Studio Guru RuangKuis</h1>
-            <p style="font-size:13.5px; color:var(--soft);">Setiap guru dapat membuat soal manual atau impor Word (.docx) untuk semua mata pelajaran.</p>
+            <p style="font-size:13.5px; color:var(--soft);">Masuk dengan akun pribadi Anda untuk menyusun soal manual atau impor Word (.docx).</p>
           </div>
         </div>
 
         <div class="auth-tabs" role="tablist" aria-label="Pilihan akses guru">
           <button type="button" class="tab-btn" role="tab" id="authTabLogin" aria-selected="true" aria-controls="formTeacherLogin">Masuk Guru</button>
           <button type="button" class="tab-btn" role="tab" id="authTabRegister" aria-selected="false" aria-controls="formTeacherRegister">Daftar Guru Baru</button>
-          <button type="button" class="tab-btn" role="tab" id="authTabAdmin" aria-selected="false" aria-controls="formTeacherAdminPin">PIN Admin Sekolah</button>
         </div>
 
         <!-- Tab 1: Teacher Login -->
@@ -645,18 +627,6 @@
           <button type="submit" class="btn primary big wide" id="btnSubmitTeacherRegister">Daftar &amp; Masuk Studio Guru</button>
         </form>
 
-        <!-- Tab 3: Admin School PIN -->
-        <form id="formTeacherAdminPin" style="display:flex; flex-direction:column; gap:14px;" hidden novalidate>
-          <div class="field">
-            <label for="inputTeacherName">Nama Guru / Admin</label>
-            <input type="text" id="inputTeacherName" placeholder="Nama lengkap pengajar" value="Guru SMK Bina Bangsa" required />
-          </div>
-          <div class="field">
-            <label for="inputTeacherPin">PIN Admin Sekolah <em>*</em></label>
-            <input type="password" id="inputTeacherPin" class="mono" inputmode="numeric" placeholder="Masukkan 6 digit PIN Admin" required />
-          </div>
-          <button type="submit" class="btn primary big wide">Masuk sebagai Admin Sekolah</button>
-        </form>
       </div>
 
       <!-- Authenticated Teacher Workspace -->
@@ -727,7 +697,7 @@
           <div class="panel" id="schoolTemplatesWrap" hidden>
             <div class="head" style="margin-bottom:14px;">
               <span class="badge-icon"><svg class="ico" aria-hidden="true"><use href="#i-Layers"></use></svg></span>
-              <h2 style="font-size:19px;">Template Kuis Sekolah (Bisa Disalin &amp; Diedit)</h2>
+              <h2 style="font-size:19px;">Contoh Kuis Pengenalan (Bisa Disalin &amp; Diedit)</h2>
             </div>
             <div id="quizTemplatesContainer" class="quiz-bank-grid"></div>
           </div>
@@ -832,42 +802,14 @@
     </section>
   </main>
 
-  <footer class="site-footer">
+  <footer class="site-footer site-footer-min">
     <div class="container">
-      <div class="footer-main">
-        <div class="footer-brand">
-          <div class="footer-logo-row">
-            <svg xmlns="http://www.w3.org/2000/svg" class="footer-logo" viewBox="0 0 48 48" fill="none" aria-hidden="true">
-              <rect x="4" y="5" width="39" height="38" rx="12" transform="rotate(-9 23 24)" fill="#4a21bf"/>
-              <rect x="5" y="3" width="39" height="37" rx="11.8" transform="rotate(-9 23 24)" fill="url(#rkLogoTile)"/>
-              <path d="M25 9 13.8 23.8c-.9 1.3-.4 2.6 1.3 2.6H22L20.3 35c-.3 1.5 1.5 2.3 2.5 1l11.3-15.4c.8-1.2.3-2.5-1.4-2.5H26l1.6-8.3c.3-1.6-1.5-2.2-2.6-.8Z" fill="white"/>
-            </svg>
-            <div>
-              <div class="footer-wordmark">Ruang<span>Kuis</span></div>
-              <div class="footer-school">SMK Bina Bangsa</div>
-            </div>
-          </div>
-          <p class="footer-desc">
-            Platform kuis kelas live untuk semua guru dan mata pelajaran. Cepat, fokus, dan nyaman di Android, iOS, tablet, maupun laptop.
-          </p>
-        </div>
-
-        <div class="footer-meta-col">
-          <div class="footer-pills" aria-label="Keunggulan platform">
-            <span class="footer-pill"><svg class="ico" aria-hidden="true"><use href="#i-BookOpen"></use></svg>Semua Mata Pelajaran</span>
-            <span class="footer-pill"><svg class="ico" aria-hidden="true"><use href="#i-Users"></use></svg>Ruang Tunggu Live</span>
-            <span class="footer-pill"><svg class="ico" aria-hidden="true"><use href="#i-Zap"></use></svg>Tanpa Login Gmail</span>
-          </div>
-          <div class="footer-domain-chip">
-            <span class="footer-status-dot" aria-hidden="true"></span>
-            <span class="mono">quiz.smkbinabangsa.biz.id</span>
-          </div>
-        </div>
-      </div>
-
       <div class="footer-bar">
-        <span>&copy; 2026 SMK Bina Bangsa · RuangKuis Kelas Live</span>
-        <span>Dirancang untuk kenyamanan ujian kelas bersama</span>
+        <span>&copy; 2026 SMK Bina Bangsa · RuangKuis Live Assessment Engine</span>
+        <span class="footer-domain-chip">
+          <span class="footer-status-dot" aria-hidden="true"></span>
+          <span class="mono">quiz.smkbinabangsa.biz.id</span>
+        </span>
       </div>
     </div>
   </footer>
@@ -888,11 +830,10 @@
     <option value="Editing Audio & Video (DKV)"></option>
     <option value="Perangkat Lunak Desain (DKV)"></option>
     <option value="Dasar-Dasar DKV"></option>
-    <option value="Teknik Komputer & Jaringan (TKJ)"></option>
-    <option value="Rekayasa Perangkat Lunak (RPL)"></option>
+    <option value="Dasar Desain Komunikasi Visual"></option>
     <option value="Akuntansi & Keuangan Lembaga (AKL)"></option>
-    <option value="Manajemen Perkantoran (MPLB / OTKP)"></option>
-    <option value="Pemasaran (BDP)"></option>
+    <option value="Manajemen Perkantoran & Layanan Bisnis (MPLB)"></option>
+    <option value="Pemasaran (PM)"></option>
     <option value="Fisika"></option>
     <option value="Kimia"></option>
     <option value="Biologi"></option>
@@ -994,8 +935,8 @@
           <span><strong>Acak Urutan Pilihan A sampai E</strong> secara unik pada tiap perangkat siswa.</span>
         </label>
         <label style="display:flex; align-items:flex-start; gap:10px; font-weight:600; font-size:13.5px;">
-          <input type="checkbox" id="chkStrictNoReveal" checked style="width:19px; height:19px; margin-top:2px; flex:none;" />
-          <span><strong>Mode Ujian Ketat Anti-Bocor:</strong> Sembunyikan benar/salah saat jeda soal (matikan jika ingin mode Wayground tampilkan poin langsung).</span>
+          <input type="checkbox" id="chkStrictNoReveal" style="width:19px; height:19px; margin-top:2px; flex:none;" />
+          <span><strong>Mode Ujian Tertutup (opsional):</strong> Sembunyikan status Benar/Salah dan skor saat jeda soal. Biarkan mati agar siswa langsung melihat "Jawaban Benar! +Poin" atau "Jawaban Salah / Belum Tepat". Kunci jawaban tidak pernah dikirim ke perangkat siswa.</span>
         </label>
         <label style="display:flex; align-items:flex-start; gap:10px; font-weight:600; font-size:13.5px;">
           <input type="checkbox" id="chkRequireFullscreen" checked style="width:19px; height:19px; margin-top:2px; flex:none;" />
@@ -1003,7 +944,7 @@
         </label>
         <label style="display:flex; align-items:flex-start; gap:10px; font-weight:600; font-size:13.5px;">
           <input type="checkbox" id="chkShowFinalScore" checked style="width:19px; height:19px; margin-top:2px; flex:none;" />
-          <span>Tampilkan angka nilai akhir (0 sampai 100) kepada siswa setelah selesai mengerjakan.</span>
+          <span>Tampilkan Nilai Akhir (0 sampai 100), Total Skor Poin, serta jumlah Benar &amp; Salah kepada siswa setelah selesai.</span>
         </label>
 
         <div class="fields">
@@ -1070,7 +1011,7 @@
             <input type="text" id="builderQuizTitle" placeholder="Contoh: Ulangan Harian 1 Matematika" required />
           </div>
           <div class="field">
-            <label for="builderQuizSubject">Mata Pelajaran (Bebas Semua Mapel) <em>*</em></label>
+            <label for="builderQuizSubject">Mata Pelajaran <em>*</em></label>
             <input type="text" id="builderQuizSubject" data-rk-suggest="allSubjectsDatalist" placeholder="Ketik atau pilih mata pelajaran" autocomplete="off" required />
           </div>
         </div>
@@ -1078,7 +1019,7 @@
         <div class="fields-3">
           <div class="field">
             <label for="builderQuizGrade">Kelas / Jurusan Sasaran</label>
-            <input type="text" id="builderQuizGrade" placeholder="Mis. XI TKJ, X Semua Jurusan" />
+            <input type="text" id="builderQuizGrade" placeholder="Mis. XI DKV, X MPLB, XII AKL" />
           </div>
           <div class="field">
             <label for="builderQuizDesc">Deskripsi Singkat</label>
